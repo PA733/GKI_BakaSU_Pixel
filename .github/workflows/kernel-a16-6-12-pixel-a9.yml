@@ -66,7 +66,7 @@ on:
 
 jobs:
   firmware:
-    runs-on: ubuntu-latest
+    runs-on: gki-build-uk
     permissions:
       contents: read
     outputs:
@@ -106,6 +106,7 @@ jobs:
     uses: ./.github/workflows/build.yml
     secrets: inherit
     with:
+      runner_label: gki-build-uk
       android_version: android16
       kernel_version: "6.12"
       sub_level: ${{ needs.firmware.outputs.sub_level }}

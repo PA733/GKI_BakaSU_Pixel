@@ -19,6 +19,9 @@ on:
   workflow_call:
     inputs:
       # ==================== 基础配置 ====================
+      runner_label:
+        type: string
+        default: ubuntu-latest
       android_version:
         required: true
         type: string
@@ -118,7 +121,7 @@ on:
 jobs:
   build-kernel:
     name: "${{ inputs.kernel_version }}.${{ inputs.sub_level }}-${{ inputs.android_version }}-${{ inputs.os_patch_level }}${{ inputs.revision && format('-{0}', inputs.revision) || '' }}-${{ inputs.clean_build && 'Clean' || inputs.ksu_variant }}"
-    runs-on: ubuntu-latest
+    runs-on: ${{ inputs.runner_label }}
     # Bypass 模式包含第二次构建，并保留每次构建的超时重试空间。
     timeout-minutes: ${{ inputs.build_bypass && 180 || inputs.pixel_a9_compat && 90 || 60 }}
 
@@ -170,6 +173,7 @@ jobs:
       # ==================== 清理磁盘空间 ====================
       # GitHub Actions 默认磁盘空间有限，需要清理不必要的预装软件
       - name: 清理磁盘空间
+        if: runner.environment == 'github-hosted'
         uses: endersonmenezes/free-disk-space@v3
         with:
           remove_android: true
@@ -1643,7 +1647,7 @@ jobs:
                   exit 1
                 fi
               fi
-              tools/bazel build --disk_cache=/home/runner/.cache/bazel --config=fast $STAMP_FLAG $LTO_FLAG $NOTRIM_FLAG $FRAG_FLAG //common:kernel_aarch64_dist || exit 1
+              tools/bazel build --disk_cache="$HOME/.cache/bazel" --config=fast $STAMP_FLAG $LTO_FLAG $NOTRIM_FLAG $FRAG_FLAG //common:kernel_aarch64_dist || exit 1
               strings ./bazel-bin/common/kernel_aarch64/Image | grep 'Linux version'
             fi
 
@@ -1850,7 +1854,7 @@ jobs:
 
           DIST_DIR="$GITHUB_WORKSPACE/gki-dist/$CONFIG"
           mkdir -p "$DIST_DIR"
-          tools/bazel run --disk_cache=/home/runner/.cache/bazel --config=fast \
+          tools/bazel run --disk_cache="$HOME/.cache/bazel" --config=fast \
             $STAMP_FLAG $LTO_FLAG $FRAG_FLAG //common:kernel_aarch64_dist -- --destdir="$DIST_DIR"
 
           echo "=== matching GKI dist ==="
@@ -1954,7 +1958,7 @@ jobs:
                   exit 1
                 fi
               fi
-              tools/bazel build --disk_cache=/home/runner/.cache/bazel --config=fast $STAMP_FLAG $LTO_FLAG $NOTRIM_FLAG $FRAG_FLAG //common:kernel_aarch64_dist || exit 1
+              tools/bazel build --disk_cache="$HOME/.cache/bazel" --config=fast $STAMP_FLAG $LTO_FLAG $NOTRIM_FLAG $FRAG_FLAG //common:kernel_aarch64_dist || exit 1
               strings ./bazel-bin/common/kernel_aarch64/Image | grep 'Linux version'
             fi
 
