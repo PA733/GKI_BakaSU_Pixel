@@ -1,0 +1,35 @@
+Subject: [PATCH] cpuidle: add a configurable CPU latency request
+
+Build the Pixel latency control separately from the idle governor. It
+starts released and can be adjusted through a module parameter.
+
+---
+diff --git a/drivers/cpuidle/Kconfig b/drivers/cpuidle/Kconfig
+--- a/drivers/cpuidle/Kconfig
++++ b/drivers/cpuidle/Kconfig
+@@ -14,6 +14,14 @@
+ 	  If you're using an ACPI-enabled platform, you should say Y here.
+ 
+ if CPU_IDLE
++
++config LOVERS_CPU_IDLE
++	bool "Configurable CPU latency QoS for the Pixel idle governor"
++	help
++	  Provide a global CPU latency QoS request for userspace tuning.
++	  Set lovers_latency_limit_us to a nonnegative latency in microseconds
++	  to request an upper bound. The default value of -1 releases the
++	  request without affecting any other clients.
+ 
+ config CPU_IDLE_MULTIPLE_DRIVERS
+ 	bool
+diff --git a/drivers/cpuidle/Makefile b/drivers/cpuidle/Makefile
+--- a/drivers/cpuidle/Makefile
++++ b/drivers/cpuidle/Makefile
+@@ -4,6 +4,7 @@
+ #
+ 
+ obj-y += cpuidle.o driver.o governor.o sysfs.o governors/
++obj-$(CONFIG_LOVERS_CPU_IDLE) += lovers_idle.o
+ obj-$(CONFIG_ARCH_NEEDS_CPU_IDLE_COUPLED) += coupled.o
+ obj-$(CONFIG_DT_IDLE_STATES)		  += dt_idle_states.o
+ obj-$(CONFIG_DT_IDLE_GENPD)		  += dt_idle_genpd.o

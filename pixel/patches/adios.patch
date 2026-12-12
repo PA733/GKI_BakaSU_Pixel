@@ -1,0 +1,21 @@
+Subject: [PATCH] block: drop out-of-tree ADIOS make targets
+
+Keep the in-tree Kbuild entries from the ADIOS patch. Its
+external-module targets would run the host build system inside the
+Android kernel tree.
+
+---
+diff --git a/block/Makefile b/block/Makefile
+--- a/block/Makefile
++++ b/block/Makefile
+@@ -39,10 +39,3 @@
+ 					   blk-crypto-sysfs.o
+ obj-$(CONFIG_BLK_INLINE_ENCRYPTION_FALLBACK)	+= blk-crypto-fallback.o
+ obj-$(CONFIG_BLOCK_HOLDER_DEPRECATED)	+= holder.o
+-
+-all:
+-	make -C /lib/modules/$(shell uname -r)/build M=$(PWD) modules
+-
+-clean:
+-	make -C /lib/modules/$(shell uname -r)/build M=$(PWD) clean
+-

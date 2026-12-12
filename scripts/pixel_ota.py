@@ -114,7 +114,7 @@ def extract_partitions(url, device, build, work, *, include_vendor_kernel_boot=F
         raise ValueError("OTA metadata disagrees with the selected device/build")
     names = "boot,system_dlkm"
     if include_vendor_kernel_boot:
-        names += ",vendor_kernel_boot"
+        names += ",vendor_kernel_boot,vendor_dlkm"
     partitions = dumper_json("list", "partitions_info.json", "-p", names)
     subprocess.run(["payload-dumper", "extract", url, "-p", names, "-o", str(work)], check=True)
     hashes = {}
@@ -164,10 +164,13 @@ def validate_manifest(xml, common):
     for p in root.iter("project"):
         path = p.get("path", p.get("name"))
         rev = p.get("revision", "")
+        if not path or path in projects:
+            raise ValueError(f"Missing or duplicate manifest project: {path}")
         if not re.fullmatch("[a-f0-9]{40}", rev):
             raise ValueError(f"Unpinned manifest project {path}: {rev}")
         projects[path] = rev
-    for path in ("common", "build/kernel", "prebuilts/clang/host/linux-x86", "prebuilts/rust"):
+    for path in ("common", "build/kernel", "prebuilts/clang/host/linux-x86", "prebuilts/rust",
+                 "prebuilts/kernel-build-tools"):
         if path not in projects:
             raise ValueError(f"Missing GKI manifest project {path}")
     if not projects["common"].startswith(common):
@@ -188,9 +191,7 @@ def download_manifest(build, common, output):
     return pins
 
 
-def stock_modules(work, output):
-    image = work / "system_dlkm.img"
-    modules = work / "modules"
+def extract_modules(image, modules):
     modules.mkdir()
     kind = subprocess.check_output(["blkid", "-p", "-s", "TYPE", "-o", "value", image],
                                    text=True).strip()
@@ -199,9 +200,19 @@ def stock_modules(work, output):
     elif kind == "ext4":
         subprocess.run(["debugfs", "-R", f"rdump / {modules}", image], check=True)
     else:
-        raise ValueError(f"Unsupported stock system_dlkm filesystem: {kind}")
-    subprocess.run([sys.executable, Path(__file__).with_name("pixel_modules.py"),
-                    modules, work / "Image", output], check=True)
+        raise ValueError(f"Unsupported {image.name} filesystem: {kind}")
+
+
+def stock_modules(work, output, *, include_vendor=False):
+    modules = work / "modules"
+    extract_modules(work / "system_dlkm.img", modules)
+    command = [sys.executable, Path(__file__).with_name("pixel_modules.py"),
+               modules, work / "Image", output]
+    if include_vendor:
+        vendor = work / "vendor-modules"
+        extract_modules(work / "vendor_dlkm.img", vendor)
+        command += ["--vendor", vendor]
+    subprocess.run(command, check=True)
 
 
 def snapshot_manifest(template, revisions, common):
@@ -287,7 +298,7 @@ def main():
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--github-output", type=Path)
     parser.add_argument("--include-vendor-kernel-boot", action="store_true",
-                        help="Extract and verify the stock vendor_kernel_boot for Pixel ZRAM packaging")
+                        help="Verify vendor_kernel_boot and vendor_dlkm for Pixel ZRAM packaging")
     args = parser.parse_args()
     work, output = args.work, args.output
     output.mkdir(parents=True, exist_ok=True)
@@ -298,7 +309,7 @@ def main():
     kernel = unpack_kernel((work / "boot.img").read_bytes())
     identity = kernel_identity(kernel)
     (work / "Image").write_bytes(kernel)
-    stock_modules(work, output)
+    stock_modules(work, output, include_vendor=args.include_vendor_kernel_boot)
     sources = resolve_sources(identity, output / "stock-gki-cert.pem", work, output)
     metadata = json.loads((work / "metadata_info.json").read_text())["properties"]
     patch = datetime.date.fromisoformat(metadata["post-security-patch-level"])

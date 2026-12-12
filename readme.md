@@ -42,13 +42,21 @@
 
 ## Pixel 11 系列内核构建
 
-在 Actions 打开 **Pixel 11 GKI from stock OTA**，点击 **Run workflow** 并选择设备型号。固件 Build ID 留空会使用该机型最新的全球稳定版。要复现指定月份或地区的固件，填写 Google Full OTA 页面列出的完整 Build ID，例如 Pixel 11 Pro XL 的 `CP4A.261105.040.D1`。默认执行 clean 构建。
+在 Actions 打开 **Pixel 11 GKI from stock OTA**，点击 **Run workflow**。默认机型为 **Pixel 11 Pro XL / kodiak**。固件 Build ID 留空时选该机型最新的全球稳定版，地区版或指定版本请填写完整 ID，如 `CP4A.261205.008.B2`。BakaSU 分支或提交留空时使用仓库固定的版本。
 
-工作流从所选 OTA 提取 `boot` 和 `system_dlkm`，解析原厂内核标识并验证模块签名。源码优先使用 Android CI 的构建清单。清单缺失时根据原厂模块证书的起始时间推定公开 superproject 快照，并要求其 common 提交与原厂内核一致。运行产物 `pixel-stock-<设备代号>-<Build ID>` 包含清单、解析依据、证书和模块 CRC。内核包上传前会核对编译结果的 release 和模块 CRC。
+默认启用 BakaSU、SUSFS、NoMount、BBG、Re-Kernel、原厂证书、LZ4KD 和 [Pixel 功能表](pixel/README.md) 中的各项优化。默认不勾选 `clean_build` 和 `cve_2026_43499_patch`。勾选 clean 会跳过功能补丁、额外镜像和 CVE 补丁，保留证书选项。要在一组功能中只关闭个别项，可在 `feature_overrides` 填写 `-cake,-teo` 等。
 
-构建完成后，`magiskboot` 会把编译好的内核装入同一 OTA 的原厂 `boot.img`。在 Actions 的 Artifacts 下载后缀为 `-boot` 的产物，解压 `*-boot.img.gz` 即可得到完整的重打包镜像。替换内核会使原厂签名失效，使用此镜像需要解锁 bootloader。
+### 选择 Pixel 镜像
 
-启用 `use_zram` 的非 clean 构建还会上传 `-pixel-zram-boot`。其中的 `boot.img.gz` 和 `vendor_kernel_boot.img.gz` 是同一次构建的配套镜像，解压后用于同一 slot。包内的 `pixel-lz4kd-config.zip` 用于在启动时选择 LZ4KD。
+默认构建会生成两个内核。**同一设备、同一固件只选下表中的一种方案**。所有 `.img.gz` 文件均需解压。替换内核会使原厂签名失效，镜像仅适用于已解锁 bootloader 的设备。保留对应 OTA 的原始分区备份。
+
+| 目的 | Actions 产物后缀 | 内容与依赖 |
+|---|---|---|
+| 使用内置 Google ZRAM，包含 LZ4 主压缩和冷页 ZSTD 控制 | `-pixel-zram-builtin` | 使用包内的 `boot.img.gz`。以保留原厂厂商分区为设计目标，另附移除重复模块的配套 `vendor_kernel_boot.img.gz`。两种启动路径都待真机验证。 |
+| 保留原厂模块化 Google ZRAM | `-boot` | 使用标准 `boot` 和原厂 `vendor_kernel_boot`。单独使用标准 AnyKernel3 也属于这条路径。 |
+| 使用通用 ZRAM 的 LZ4KD 后端 | `-pixel-zram-boot` | 使用该包内成对的 `boot` 和 `vendor_kernel_boot`。另含算法配置包。详见 [LZ4KD 配套说明](zram/PIXEL-LZ4KD.md)。 |
+
+工作流只提取和验证所选 OTA 的分区，构建内核并制作镜像。源码优先取 Android CI 的清单。清单缺失时根据原厂模块证书时间匹配公开 superproject 快照，并核对 common 提交和整个清单。产物 `pixel-stock-<设备代号>-<Build ID>` 保存原厂信息，`-pixel-verification` 保存各版本的有效配置、源码版本、链接符号、模块校验结果与 Image 哈希。静态验证无法确认开机、模块实际加载或功耗表现。
 
 ### Pixel 自托管 Runner 依赖
 
@@ -56,7 +64,7 @@
 
 ```bash
 apt-get install -y build-essential git curl wget jq zip unzip rsync bc cpio xz-utils openssl \
-  ccache python3 python3-pyelftools python3-kconfiglib bison flex libssl-dev libelf-dev \
+  ccache python3 python3-yaml python3-kconfiglib bison flex libssl-dev libelf-dev \
   dwarves erofs-utils e2fsprogs util-linux lz4 zstd golang-go liblzma-dev
 ```
 
@@ -89,7 +97,7 @@ chmod 0755 "$HOME/.local/bin/repo"
 
 Android 16 / 6.12 的 `use_zram` 使用原生 ZRAM LZ4KD 后端，支持 ARM64 4 KiB 页。构建时设置 `clean_build=false`、`use_zram=true`，同时保留原有 LZO/LZ4/ZSTD 后端。算法源码来自工作流下载的 `SukiSU_patch/other/zram/lz4k`；6.12 使用本仓库的专用接入补丁。
 
-Pixel A9 使用原厂 `zsmalloc.ko`、`zram_gs.ko` 和 `zcomp_gs_cpu.ko`，不能将 ZRAM/ZSMALLOC 改为内建后只替换 boot：这会导致原厂模块重复导出符号并卡在第一阶段启动。Pixel 构建保留 `CONFIG_ZRAM=m`、`CONFIG_ZSMALLOC=m`，额外导出匹配的 LZ4KD `zram.ko`；需要同步更新 `vendor_kernel_boot` 并配置系统选择算法，操作及回退方式见 [Pixel LZ4KD 配套镜像](zram/PIXEL-LZ4KD.md)。单独安装内核 Image 会继续使用原厂 ZRAM。其他 6.12 构建维持内建方案。
+Pixel 11 的 LZ4KD 和内置 Google ZRAM 采用独立内核。LZ4KD 需要更新成对的镜像，内置版保留 Google 的压缩后端和慢速通道。两套产物的使用条件见 [Pixel 构建说明](pixel/README.md)。其他 6.12 构建维持原有方案。
 
 系统启动脚本可能重新选择压缩算法；运行 `cat /sys/block/zram0/comp_algorithm` 可检查可用算法及方括号标记的当前算法。启用此选项时，CI 会先运行编解码及后端错误处理测试，再编译内核并检查最终 Image 的 LZ4KD 配置。
 

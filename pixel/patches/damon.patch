@@ -1,0 +1,87 @@
+Subject: [PATCH] mm/damon: adapt reclaim to pressure and refaults
+
+Take a baseline whenever parameters are committed. Adapt monitoring and
+reclaim in the aggregation callback. Preserve the page flag numbers used
+by the stock MTE and OEM paths.
+
+---
+diff --git a/mm/damon/Kconfig b/mm/damon/Kconfig
+--- a/mm/damon/Kconfig
++++ b/mm/damon/Kconfig
+@@ -113,6 +113,15 @@
+ 	  reclamation under light memory pressure, while the traditional page
+ 	  scanning-based reclamation is used for heavy pressure.
+ 
++config DAMON_RECLAIM_ADAPTIVE
++	bool "Adapt DAMOS quotas, cold age and sampling to memory pressure"
++	depends on DAMON_RECLAIM && PSI && 64BIT
++	help
++	  Use memory pressure and refault information to back off proactive
++	  reclaim. Tune the monitoring intervals for quiet working sets.
++	  Configured DAMOS quotas remain upper bounds. This option does
++	  not start DAMON_RECLAIM on its own.
++
+ config DAMON_LRU_SORT
+ 	bool "Build DAMON-based LRU-lists sorting (DAMON_LRU_SORT)"
+ 	depends on DAMON_PADDR
+diff --git a/mm/damon/reclaim.c b/mm/damon/reclaim.c
+--- a/mm/damon/reclaim.c
++++ b/mm/damon/reclaim.c
+@@ -181,6 +181,10 @@
+ 			NUMA_NO_NODE);
+ }
+ 
++#ifdef CONFIG_DAMON_RECLAIM_ADAPTIVE
++#include "reclaim-adaptive.h"
++#endif
++
+ static int damon_reclaim_apply_parameters(void)
+ {
+ 	struct damon_ctx *param_ctx;
+@@ -238,6 +242,10 @@
+ 	if (err)
+ 		goto out;
+ 	err = damon_commit_ctx(ctx, param_ctx);
++#ifdef CONFIG_DAMON_RECLAIM_ADAPTIVE
++	if (!err)
++		adaptive_reset(ctx);
++#endif
+ out:
+ 	damon_destroy_ctx(param_ctx);
+ 	return err;
+@@ -317,6 +325,9 @@
+ {
+ 	struct damos *s;
+ 
++#ifdef CONFIG_DAMON_RECLAIM_ADAPTIVE
++	damon_reclaim_adaptive_update(c);
++#endif
+ 	/* update the stats parameter */
+ 	damon_for_each_scheme(s, c)
+ 		damon_reclaim_stat = s->stat;
+diff --git a/include/linux/page-flags.h b/include/linux/page-flags.h
+--- a/include/linux/page-flags.h
++++ b/include/linux/page-flags.h
+@@ -120,10 +120,6 @@
+ #ifdef CONFIG_MEMORY_FAILURE
+ 	PG_hwpoison,		/* hardware poisoned page. Don't touch */
+ #endif
+-#if defined(CONFIG_PAGE_IDLE_FLAG) && defined(CONFIG_64BIT)
+-	PG_young,
+-	PG_idle,
+-#endif
+ #ifdef CONFIG_ARCH_USES_PG_ARCH_2
+ 	PG_arch_2,
+ #endif
+@@ -135,6 +131,11 @@
+ 	PG_oem_reserved_2,
+ 	PG_oem_reserved_3,
+ 	PG_oem_reserved_4,
++#endif
++	/* Keep stock arm64 MTE and Pixel OEM flag numbers intact. */
++#if defined(CONFIG_PAGE_IDLE_FLAG) && defined(CONFIG_64BIT)
++	PG_young,
++	PG_idle,
+ #endif
+ 	__NR_PAGEFLAGS,
+ 

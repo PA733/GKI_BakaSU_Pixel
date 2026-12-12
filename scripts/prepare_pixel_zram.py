@@ -7,12 +7,13 @@ boot and vendor_kernel_boot backups: the replacement module and kernel are a pai
 """
 
 import argparse
-import base64
 from dataclasses import dataclass
+import gzip
 import hashlib
 import json
 from pathlib import Path
 import re
+import ssl
 import struct
 import subprocess
 import sys
@@ -88,7 +89,11 @@ def module_name(path):
     return Path(path).name.removesuffix(".ko").replace("-", "_")
 
 
-def patch_ramdisk(entries, module):
+def patch_ramdisk(entries, module, *, builtin=False):
+    """Replace the two vendor drivers, or remove the entire built-in stack."""
+    if builtin != (module is None):
+        raise ValueError("Supply a replacement zram.ko only when building modular ZRAM")
+    removed = REMOVED | {"zsmalloc"} if builtin else REMOVED
     paths = {e.name.removeprefix("./"): e for e in entries}
     if len(paths) != len(entries):
         raise ValueError("Duplicate ramdisk paths")
@@ -104,12 +109,13 @@ def patch_ramdisk(entries, module):
         owner, sep, requirements = line.partition(":")
         if not sep:
             raise ValueError("Malformed modules.dep")
-        if module_name(owner) in REMOVED:
+        if module_name(owner) in removed:
             continue
-        if any(module_name(x) in REMOVED for x in requirements.split()):
+        if any(module_name(x) in removed for x in requirements.split()):
             raise ValueError(f"Another module depends on vendor ZRAM: {owner}")
         lines.append(line)
-    lines.append("/lib/modules/zram.ko: /lib/modules/zsmalloc.ko")
+    if not builtin:
+        lines.append("/lib/modules/zram.ko: /lib/modules/zsmalloc.ko")
     deps.data = ("\n".join(lines) + "\n").encode()
 
     load = paths["lib/modules/modules.load"]
@@ -117,11 +123,14 @@ def patch_ramdisk(entries, module):
     replacements = 0
     for line in load.data.decode().splitlines():
         name = module_name(line.strip())
+        if name == "zram_gs":
+            replacements += 1
+        if builtin and name in removed:
+            continue
         if name == "zcomp_gs_cpu":
             continue
         if name == "zram_gs":
             line = line.replace("zram_gs.ko", "zram.ko")
-            replacements += 1
         lines.append(line)
     if replacements != 1:
         raise ValueError("Expected one zram_gs.ko entry in modules.load")
@@ -139,13 +148,25 @@ def patch_ramdisk(entries, module):
             if not tokens or tokens[0].startswith("#"):
                 lines.append(line)
                 continue
+            if len(tokens) < 2:
+                raise ValueError(f"Malformed {filename}")
             owner = tokens[-1] if filename == "modules.alias" else tokens[1]
-            if module_name(owner) in REMOVED:
+            if module_name(owner) in removed:
                 continue
-            if any(module_name(x) in REMOVED for x in tokens):
+            if any(module_name(x) in removed for x in tokens):
                 raise ValueError(f"Unexpected vendor ZRAM reference in {filename}")
             lines.append(line)
         entry.data = ("\n".join(lines) + "\n").encode()
+
+    for path, entry in paths.items():
+        if path.startswith("lib/modules/modules."):
+            for name in removed:
+                if re.search(rb"(?<![\w-])" + name.encode() + rb"(?![\w-])", entry.data):
+                    raise ValueError(f"Unresolved {name} reference in {path}")
+
+    if builtin:
+        return [e for e in entries if e.name.removeprefix("./") not in
+                {f"lib/modules/{name}.ko" for name in removed}]
 
     old = paths["lib/modules/zram_gs.ko"]
     old.name = old.name.replace("zram_gs.ko", "zram.ko")
@@ -155,13 +176,16 @@ def patch_ramdisk(entries, module):
 
 class Elf:
     def __init__(self, data):
-        if data[:6] != b"\x7fELF\x02\x01" or struct.unpack_from("<H", data, 18)[0] != 183:
+        if (len(data) < 64 or data[:6] != b"\x7fELF\x02\x01" or
+                struct.unpack_from("<HH", data, 16) != (1, 183)):
             raise ValueError("Expected an AArch64 ELF64 module")
         offset = struct.unpack_from("<Q", data, 40)[0]
         stride, count, names_index = struct.unpack_from("<3H", data, 58)
         if stride != 64 or not 0 < names_index < count or offset + stride * count > len(data):
             raise ValueError("Invalid module section table")
         self.headers = [struct.unpack_from("<IIQQQQIIQQ", data, offset + i * stride) for i in range(count)]
+        if any(h[4] + h[5] > len(data) for h in self.headers if h[1] != 8):
+            raise ValueError("Truncated module section")
         self.contents = [data[h[4]:h[4] + h[5]] if h[1] != 8 else b"" for h in self.headers]
         strings = self.contents[names_index]
         self.sections = {self.string(strings, h[0]): self.contents[i] for i, h in enumerate(self.headers)}
@@ -174,11 +198,29 @@ class Elf:
         return dict(x.decode().split("=", 1) for x in self.sections[".modinfo"].split(b"\0") if b"=" in x)
 
     def imports(self):
-        names = self.sections["__version_ext_names"].rstrip(b"\0").split(b"\0")
-        crcs = self.sections["__version_ext_crcs"]
-        if len(crcs) != 4 * len(names):
-            raise ValueError("Invalid extended module versions")
-        return {name.decode(): struct.unpack_from("<I", crcs, 4 * i)[0] for i, name in enumerate(names)}
+        """Read extended Android or legacy 64-bit Linux module versions."""
+        crcs = self.sections.get("__version_ext_crcs")
+        names = self.sections.get("__version_ext_names")
+        if crcs is not None or names is not None:
+            if not crcs or not names or not names.endswith(b"\0"):
+                raise ValueError("Incomplete extended module versions")
+            symbols = names.rstrip(b"\0").split(b"\0")
+            if len(crcs) != 4 * len(symbols):
+                raise ValueError("Invalid extended module versions")
+            rows = ((value[0], name) for value, name in
+                    zip(struct.iter_unpack("<I", crcs), symbols, strict=True))
+        else:
+            legacy = self.sections.get("__versions")
+            if not legacy or len(legacy) % 64:
+                raise ValueError("Missing or incomplete module symbol versions")
+            rows = struct.iter_unpack("<Q56s", legacy)
+        versions = {}
+        for crc, raw in rows:
+            name = raw.split(b"\0", 1)[0].decode("ascii")
+            if not re.fullmatch(r"[A-Za-z0-9_.$]+", name) or name in versions or crc > 0xffffffff:
+                raise ValueError(f"Invalid module symbol version for {name!r}")
+            versions[name] = crc
+        return versions
 
     def exports(self):
         result = {}
@@ -194,22 +236,23 @@ class Elf:
         return result
 
 
-def verify_module_signature(module, image):
+def split_signature(module):
+    """Split the Linux sign-file trailer. Only detached PKCS#7 is supported."""
     magic = b"~Module signature appended~\n"
-    if not module.endswith(magic):
-        raise ValueError("Expected the CI-signed GKI zram.ko")
-    header_end = len(module) - len(magic)
-    header_start = header_end - 12
-    header = module[header_start:header_end]
+    end = len(module) - len(magic)
+    if end <= 12 or not module.endswith(magic):
+        raise ValueError("Missing kernel module signature")
+    header = module[end - 12:end]
     size = int.from_bytes(header[8:12], "big")
-    if len(header) != 12 or header[2] != 2 or header[3:8] != bytes(5) or not 0 < size <= header_start:
+    if header[:8] != b"\0\0\x02" + bytes(5) or not 0 < size < end - 12:
         raise ValueError("Unsupported kernel module signature format")
-    signature_start = header_start - size
+    return module[:end - 12 - size], module[end - 12 - size:end - 12]
 
+
+def kernel_certs(image):
     # DER X.509 certificates have a TBS sequence, signature algorithm sequence,
     # and signature BIT STRING. Locate embedded certificates without an ELF
     # vmlinux or third-party Python ASN.1 dependency, then let OpenSSL parse them.
-    certs = set()
     for match in re.finditer(rb"\x30\x82..\x30\x82", image, re.DOTALL):
         start = match.start()
         size = int.from_bytes(image[start + 2:start + 4], "big") + 4
@@ -221,24 +264,37 @@ def verify_module_signature(module, image):
             continue
         signature = algorithm + 2 + cert[algorithm + 1]
         if signature < size and cert[signature] == 3:
-            certs.add(cert)
-    if not certs:
-        raise ValueError("No embedded signing certificates found in Image")
+            yield cert
+
+
+def verified_certificate(image, modules):
+    """Find one embedded public key that verifies every detached module signature."""
+    if not modules:
+        raise ValueError("Missing signed modules")
     with tempfile.TemporaryDirectory(prefix="pixel-module-signature-") as temp:
         root = Path(temp)
-        (root / "module").write_bytes(module[:signature_start])
-        (root / "signature.der").write_bytes(module[signature_start:header_start])
-        (root / "certificates.pem").write_bytes(b"".join(
-            b"-----BEGIN CERTIFICATE-----\n" + base64.encodebytes(cert) + b"-----END CERTIFICATE-----\n"
-            for cert in sorted(certs)
-        ))
-        result = subprocess.run([
-            "openssl", "cms", "-verify", "-binary", "-inform", "DER", "-noverify", "-nointern",
-            "-in", str(root / "signature.der"), "-content", str(root / "module"),
-            "-certfile", str(root / "certificates.pem"), "-out", str(root / "verified"),
-        ], capture_output=True)
-        if result.returncode:
-            raise ValueError("Module signature does not verify against certificates embedded in Image")
+        signed = []
+        for index, module in enumerate(modules):
+            content, signature = split_signature(module)
+            body, sig = root / f"{index}.ko", root / f"{index}.p7"
+            body.write_bytes(content)
+            sig.write_bytes(signature)
+            signed.append((body, sig))
+        cert = root / "candidate.pem"
+        for der in kernel_certs(image):
+            pem = ssl.DER_cert_to_PEM_cert(der)
+            cert.write_text(pem)
+            if all(subprocess.run([
+                    "openssl", "cms", "-verify", "-binary", "-nointern", "-noverify",
+                    "-inform", "DER", "-in", sig, "-content", body, "-certfile", cert,
+                    "-out", "/dev/null"], stderr=subprocess.DEVNULL).returncode == 0
+                   for body, sig in signed):
+                return pem
+    raise ValueError("Module signature does not verify against certificates embedded in Image")
+
+
+def verify_module_signature(module, image):
+    verified_certificate(image, [module])
 
 
 def validate_module(module, stock_zsmalloc, image, symvers):
@@ -319,6 +375,10 @@ def make_boot(original, image):
     old_kernel = original[page:page + kernel_size]
     if old_kernel.startswith(LEGACY_LZ4):
         image = lz4(image)
+    elif old_kernel.startswith(b"\x04\x22\x4d\x18"):
+        image = subprocess.run(["lz4", "-9", "-c"], input=image, capture_output=True, check=True).stdout
+    elif old_kernel.startswith(b"\x1f\x8b"):
+        image = gzip.compress(image, mtime=0)
     elif old_kernel[56:60] != b"ARM\x64":
         raise ValueError("Unsupported boot kernel compression")
     header = bytearray(original[:header_size])
@@ -380,6 +440,21 @@ def avb_metadata(image, partition):
     return metadata
 
 
+def check_backup_pair(boot, vendor):
+    """A shared kernel release does not uniquely identify a Pixel device or OTA."""
+    def fingerprint(image, partition):
+        prefix = f"com.android.build.{partition}.fingerprint:"
+        props = avb_metadata(image, partition)["props"]
+        values = [prop.removeprefix(prefix) for prop in props if prop.startswith(prefix)]
+        if len(values) != 1 or not values[0].strip():
+            raise ValueError(f"Expected one nonempty {partition} build fingerprint")
+        return values[0]
+
+    if fingerprint(boot, "boot") != fingerprint(vendor, "vendor_kernel_boot"):
+        raise ValueError("boot and vendor_kernel_boot build fingerprints differ. "
+                         "Use backups from the same Pixel and firmware")
+
+
 def refresh_avb_footer(patched, original, partition, avbtool):
     metadata = avb_metadata(original, partition)
     if partition == "boot":
@@ -403,7 +478,33 @@ def refresh_avb_footer(patched, original, partition, avbtool):
             args += ["--prop", prop]
         subprocess.run(args, check=True, capture_output=True)
         subprocess.run(command + ["verify_image", "--image", str(path)], check=True, capture_output=True)
-        return path.read_bytes()
+        output = path.read_bytes()
+        if len(output) != len(original) or avb_metadata(output, partition) != metadata:
+            raise ValueError(f"Wrong partition size or AVB metadata for {partition}")
+        return output
+
+
+def vendor_entries(original):
+    return read_cpio(lz4(vendor_parts(original)[2][0], decompress=True))
+
+
+def repack_vendor(original, entries, module, avbtool, *, builtin=False):
+    changed = write_cpio(patch_ramdisk(entries, module, builtin=builtin))
+    vendor = refresh_avb_footer(make_vendor_boot(original, changed), original, "vendor_kernel_boot", avbtool)
+    if lz4(vendor_parts(vendor)[2][0], decompress=True) != changed:
+        raise ValueError("Repacked vendor ramdisk mismatch")
+    return vendor
+
+
+def lz4kd_vendor(original, image, bundle, avbtool):
+    entries = vendor_entries(original)
+    allocators = [e.data for e in entries if e.name.removeprefix("./") == "lib/modules/zsmalloc.ko"]
+    if len(allocators) != 1:
+        raise ValueError("Expected one stock ZSMALLOC module")
+    module = (bundle / "zram.ko").read_bytes()
+    release = validate_module(module, allocators[0], image, (bundle / "vmlinux.symvers").read_text())
+    vendor = repack_vendor(original, entries, module, avbtool)
+    return vendor, release, sha256(module)
 
 
 def sha256(data):
@@ -422,28 +523,21 @@ def main():
         parser.error("Output directory must not exist; preserve earlier backups")
     try:
         original = args.vendor_kernel_boot.read_bytes()
-        _, _, parts = vendor_parts(original)
-        entries = read_cpio(lz4(parts[0], decompress=True))
-        stock_zsmalloc = next(e.data for e in entries if e.name.removeprefix("./") == "lib/modules/zsmalloc.ko")
+        stock_boot = args.boot.read_bytes() if args.boot else None
+        if stock_boot is not None:
+            check_backup_pair(stock_boot, original)
         image = (args.bundle / "Image").read_bytes()
-        module = (args.bundle / "zram.ko").read_bytes()
         avbtool = (args.avbtool or args.bundle / "avbtool").resolve()
         if not args.avbtool:
             # GitHub artifact downloads reset executable permissions.
             avbtool.chmod(avbtool.stat().st_mode | 0o100)
-        release = validate_module(module, stock_zsmalloc, image, (args.bundle / "vmlinux.symvers").read_text())
-        changed = write_cpio(patch_ramdisk(entries, module))
-        vendor = make_vendor_boot(original, changed)
-        # Round-trip the actual compressed image before writing any outputs.
-        assert lz4(vendor_parts(vendor)[2][0], decompress=True) == changed
-        vendor = refresh_avb_footer(vendor, original, "vendor_kernel_boot", avbtool)
+        vendor, release, module_hash = lz4kd_vendor(original, image, args.bundle, avbtool)
         outputs = {"vendor_kernel_boot-stock.img": original, "vendor_kernel_boot-lz4kd.img": vendor}
-        if args.boot:
-            stock_boot = args.boot.read_bytes()
+        if stock_boot is not None:
             boot = refresh_avb_footer(make_boot(stock_boot, image), stock_boot, "boot", avbtool)
             outputs.update({"boot-stock.img": stock_boot, "boot-lz4kd.img": boot})
         report = {"kernel_release": release, "image_sha256": sha256(image),
-                  "zram_module_sha256": sha256(module),
+                  "zram_module_sha256": module_hash,
                   "files": {name: sha256(data) for name, data in outputs.items()}}
         args.output.mkdir(parents=True)
         for name, data in outputs.items():

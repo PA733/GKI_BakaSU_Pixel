@@ -1,0 +1,62 @@
+Subject: [PATCH] cpufreq: adjust schedutil ramp and hold behavior
+
+Allow faster increases on frequency-invariant policies while retaining a
+limit on downscaling. Initialize every sibling before installing a
+shared policy hook.
+
+---
+diff --git a/kernel/sched/cpufreq_schedutil.c b/kernel/sched/cpufreq_schedutil.c
+--- a/kernel/sched/cpufreq_schedutil.c
++++ b/kernel/sched/cpufreq_schedutil.c
+@@ -100,8 +100,13 @@
+ 		return true;
+ 	}
+ 
++	/* Frequency-invariant policies can ramp up immediately. Keep the
++	 * driver's direct adjust_perf path on its original rate limit.
++	 */
++	if (arch_scale_freq_invariant() && !cpufreq_driver_has_adjust_perf())
++		return true;
++
+ 	delta_ns = time - sg_policy->last_freq_update_time;
+-
+ 	return delta_ns >= sg_policy->freq_update_delay_ns;
+ }
+ 
+@@ -122,6 +127,12 @@
+ 		    !cpufreq_driver_test_flags(CPUFREQ_NEED_UPDATE_LIMITS))
+ 			return false;
+ 	} else if (sg_policy->next_freq == next_freq) {
++		return false;
++	} else if (next_freq < sg_policy->next_freq &&
++		   (s64)(time - sg_policy->last_freq_update_time) <
++		   sg_policy->freq_update_delay_ns) {
++		/* The deferred target must be resolved again after the hold. */
++		sg_policy->cached_raw_freq = 0;
+ 		return false;
+ 	}
+ 
+@@ -804,6 +815,10 @@
+ 	}
+ 
+ 	tunables->rate_limit_us = cpufreq_policy_transition_delay_us(policy);
++	if (arch_scale_freq_invariant() && !cpufreq_driver_has_adjust_perf())
++		tunables->rate_limit_us = max(tunables->rate_limit_us,
++			arch_scale_cpu_capacity(policy->cpu) >= SCHED_CAPACITY_SCALE ?
++			2500U : 2000U);
+ 
+ 	policy->governor_data = sg_policy;
+ 	sg_policy->tunables = tunables;
+@@ -888,6 +903,12 @@
+ 		memset(sg_cpu, 0, sizeof(*sg_cpu));
+ 		sg_cpu->cpu = cpu;
+ 		sg_cpu->sg_policy = sg_policy;
++	}
++
++	/* A shared policy callback can inspect all siblings immediately. */
++	for_each_cpu(cpu, policy->cpus) {
++		struct sugov_cpu *sg_cpu = &per_cpu(sugov_cpu, cpu);
++
+ 		cpufreq_add_update_util_hook(cpu, &sg_cpu->update_util, uu);
+ 	}
+ 	return 0;

@@ -1,0 +1,18 @@
+Subject: [PATCH] cpuidle/teo: count short tick intercepts
+
+Count a timer intercept toward the scheduler tick prediction when
+measured residency was at most one tick. Keep the original state bins.
+
+---
+diff --git a/drivers/cpuidle/governors/teo.c b/drivers/cpuidle/governors/teo.c
+--- a/drivers/cpuidle/governors/teo.c
++++ b/drivers/cpuidle/governors/teo.c
+@@ -251,7 +251,7 @@
+ 		cpu_data->state_bins[idx_timer].hits += PULSE;
+ 	} else {
+ 		cpu_data->state_bins[idx_duration].intercepts += PULSE;
+-		if (TICK_NSEC <= measured_ns)
++		if (measured_ns <= TICK_NSEC)
+ 			cpu_data->tick_intercepts += PULSE;
+ 	}
+ }

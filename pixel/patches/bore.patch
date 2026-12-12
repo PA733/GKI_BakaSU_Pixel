@@ -1,0 +1,155 @@
+Subject: [PATCH] sched/fair: integrate burst scoring with Android EEVDF
+
+Account execution and sleep at task granularity. Use the stock EEVDF
+reweighting code and three unused Android KABI words so that both the C
+and Rust task layouts remain unchanged.
+
+---
+diff --git a/init/Kconfig b/init/Kconfig
+--- a/init/Kconfig
++++ b/init/Kconfig
+@@ -1375,6 +1375,21 @@
+ 	  entries.
+ 
+ 	  If unsure, say N here.
++
++config SCHED_BORE
++	bool "Burst-Oriented Response Enhancer for Android EEVDF"
++	depends on SYSCTL && ANDROID_KABI_RESERVE && 64BIT
++	help
++	  Score CPU bursts of fair-class tasks and apply a bounded nice
++	  penalty through the EEVDF load accounting code. This uses reserved
++	  words in task_struct and leaves group scheduling in place.
++	  The kernel.sched_bore sysctl can disable scoring at runtime.
++
++config SCHED_BORE_MAX_PENALTY
++	int "Maximum BORE nice penalty"
++	depends on SCHED_BORE
++	range 0 39
++	default 8
+ 
+ config SCHED_AUTOGROUP
+ 	bool "Automatic process group scheduling"
+diff --git a/kernel/sched/fair.c b/kernel/sched/fair.c
+--- a/kernel/sched/fair.c
++++ b/kernel/sched/fair.c
+@@ -1268,6 +1268,10 @@
+ 	return update_se(rq, &rq->donor->se);
+ }
+ 
++#ifdef CONFIG_SCHED_BORE
++#include "bore.h"
++#endif
++
+ /*
+  * Update the current task's runtime statistics.
+  */
+@@ -1293,6 +1297,10 @@
+ 		return;
+ 
+ 	curr->vruntime += calc_delta_fair(delta_exec, curr);
++#ifdef CONFIG_SCHED_BORE
++	if (entity_is_task(curr) && curr->on_rq && rq->donor == rq->curr)
++		update_curr_bore(cfs_rq, task_of(curr), delta_exec);
++#endif
+ 	resched = update_deadline(cfs_rq, curr);
+ 	update_min_vruntime(cfs_rq);
+ 
+@@ -4012,6 +4020,10 @@
+ 
+ 	reweight_entity(cfs_rq, se, lw->weight);
+ 	load->inv_weight = lw->inv_weight;
++#ifdef CONFIG_SCHED_BORE
++	/* A nice or policy change has just replaced the adjusted weight. */
++	task_bore_stats(p)->score = 0;
++#endif
+ }
+ 
+ static inline int throttled_hierarchy(struct cfs_rq *cfs_rq);
+@@ -5495,6 +5507,10 @@
+ 	/*
+ 	 * EEVDF: vd_i = ve_i + r_i/w_i
+ 	 */
++#ifdef CONFIG_SCHED_BORE
++	if ((flags & ENQUEUE_WAKEUP) && entity_is_task(se))
++		vslice -= min(vslice / 2, bore_wake_credit(cfs_rq, se));
++#endif
+ 	se->deadline = se->vruntime + vslice;
+ 	trace_android_rvh_place_entity(cfs_rq, se, flags, &vruntime);
+ }
+@@ -5653,6 +5669,10 @@
+ 
+ 	update_curr(cfs_rq);
+ 	clear_buddies(cfs_rq, se);
++#ifdef CONFIG_SCHED_BORE
++	if (sleep && !(flags & DEQUEUE_DELAYED) && entity_is_task(se))
++		restart_burst_bore(cfs_rq, task_of(se));
++#endif
+ 
+ 	if (flags & DEQUEUE_DELAYED) {
+ 		SCHED_WARN_ON(!se->sched_delayed);
+@@ -13477,6 +13497,9 @@
+  */
+ static void task_fork_fair(struct task_struct *p)
+ {
++#ifdef CONFIG_SCHED_BORE
++	reset_task_bore(p);
++#endif
+ 	set_task_max_allowed_capacity(p);
+ }
+ 
+@@ -13593,6 +13616,9 @@
+ 
+ static void switched_to_fair(struct rq *rq, struct task_struct *p)
+ {
++#ifdef CONFIG_SCHED_BORE
++	reset_task_bore(p);
++#endif
+ 	SCHED_WARN_ON(p->se.sched_delayed);
+ 
+ 	attach_task_cfs_rq(p);
+diff --git a/kernel/sched/core.c b/kernel/sched/core.c
+--- a/kernel/sched/core.c
++++ b/kernel/sched/core.c
+@@ -5375,6 +5375,11 @@
+ 		p->sched_class = &fair_sched_class;
+ 	}
+ 
++#ifdef CONFIG_SCHED_BORE
++	/* Do not seed the child's PELT load with the parent's burst penalty. */
++	if (task_bore_stats(p)->score)
++		set_load_weight(p, false);
++#endif
+ 	init_entity_runnable_average(&p->se);
+ 	trace_android_rvh_finish_prio_fork(p);
+ 
+diff --git a/kernel/sched/sched.h b/kernel/sched/sched.h
+--- a/kernel/sched/sched.h
++++ b/kernel/sched/sched.h
+@@ -128,6 +128,26 @@
+ 
+ extern __read_mostly int scheduler_running;
+ 
++#ifdef CONFIG_SCHED_BORE
++/*
++ * Keep the public task_struct (including bindgen's Rust representation)
++ * unchanged. These reserved words must be unused in the selected GKI.
++ * Task-local state is accessed under the rq lock or during fork.
++ */
++struct bore_stats {
++	u16 prev;
++	u16 curr;
++	u8 score;
++	bool updating;
++};
++
++static inline struct bore_stats *task_bore_stats(struct task_struct *p)
++{
++	static_assert(sizeof(struct bore_stats) <= sizeof(p->__kabi_reserved5));
++	return (struct bore_stats *)&p->__kabi_reserved5;
++}
++#endif
++
+ extern unsigned long calc_load_update;
+ extern atomic_long_t calc_load_tasks;
+ 

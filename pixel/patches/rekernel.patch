@@ -1,0 +1,231 @@
+Subject: [PATCH] android: integrate Re-Kernel 11.7 with both Binder drivers
+
+Build the current multi-object driver into the GKI. Keep C Binder hooks
+separate from the Rust event listener. Require privilege for Generic
+Netlink monitoring and avoid accessing private asynchronous Binder
+queues.
+
+---
+diff --git a/drivers/rekernel/rekernel.h b/drivers/rekernel/rekernel.h
+--- a/drivers/rekernel/rekernel.h
++++ b/drivers/rekernel/rekernel.h
+@@ -3,7 +3,7 @@
+ 
+ /* Re:Kernel version, single source of truth (used in logs and the version query). */
+ #define REKERNEL_MAJOR_VERSION                "11.7"
+-#define CLEAN_UP_ASYNC_BINDER
++/* Pixel can load Rust Binder. Do not touch C Binder private queues. */
+ 
+ #define MIN_USERAPP_UID                 (10000)
+ #define MAX_SYSTEM_UID                  (2000)
+diff --git a/drivers/rekernel/rekernel_binder.c b/drivers/rekernel/rekernel_binder.c
+--- a/drivers/rekernel/rekernel_binder.c
++++ b/drivers/rekernel/rekernel_binder.c
+@@ -19,7 +19,8 @@
+ #include <linux/tracepoint.h>
+ #include <linux/workqueue.h>
+ #include <trace/hooks/binder.h>
+-#include <../android/binder_internal.h>
++#include <linux/sched/task.h>
++#include "../android/binder_internal.h"
+ #include "rekernel_internal.h"
+ 
+ #ifdef CLEAN_UP_ASYNC_BINDER
+@@ -72,10 +73,10 @@
+ 	if (is_async
+ 		&& (alloc->free_async_space < 3 * (size + sizeof(struct binder_buffer))
+ 		|| (alloc->free_async_space < WARN_AHEAD_SPACE))) {
+-		rcu_read_lock();
+-		p = find_task_by_vpid(alloc->pid);
+-		rcu_read_unlock();
+-		if (p != NULL && line_is_frozen(p)) {
++		p = find_get_task_by_vpid(alloc->pid);
++		if (!p)
++			return;
++		if (line_is_frozen(p)) {
+ #ifdef DEBUG
+ 			pr_info("[Re-Kernel LKM] Binder Free buffer full! from=%d | target=%d\n", task_uid(current).val, task_uid(p).val);
+ #endif
+@@ -85,6 +86,7 @@
+ 				sendMessage(binder_kmsg, len);
+ 			}
+ 		}
++		put_task_struct(p);
+ 	}
+ }
+ 
+@@ -453,8 +455,13 @@
+ 		pr_err("register_trace_android_vh_binder_trans failed, rc=%d\n", rc);
+ 		goto unregister_reply_hook;
+ 	}
++	rc = rekernel_register_rust_binder();
++	if (rc)
++		goto unregister_transaction_hook;
+ 	return LINE_SUCCESS;
+ 
++unregister_transaction_hook:
++	unregister_trace_android_vh_binder_trans(line_binder_transaction, NULL);
+ unregister_reply_hook:
+ 	unregister_trace_android_vh_binder_reply(line_binder_reply, NULL);
+ unregister_preset_hook:
+@@ -466,6 +473,7 @@
+ 
+ void unregister_binder(void)
+ {
++	rekernel_unregister_rust_binder();
+ 	unregister_trace_android_vh_binder_alloc_new_buf_locked(line_binder_alloc_new_buf_locked, NULL);
+ 	unregister_trace_android_vh_binder_preset(line_binder_preset, NULL);
+ 	unregister_trace_android_vh_binder_reply(line_binder_reply, NULL);
+diff --git a/drivers/rekernel/Makefile b/drivers/rekernel/Makefile
+--- a/drivers/rekernel/Makefile
++++ b/drivers/rekernel/Makefile
+@@ -1,5 +1,6 @@
+-obj-m := rekernel.o
++obj-$(CONFIG_REKERNEL) += rekernel.o
+ rekernel-y := rekernel_main.o rekernel_netlink.o rekernel_binder.o rekernel_signal.o rekernel_netfilter.o
++rekernel-y += rekernel_rust_binder.o
+ ifdef REKERNEL_VERSION
+ ccflags-y += -DREKERNEL_VERSION=\"$(REKERNEL_VERSION)\"
+ endif
+diff --git a/drivers/rekernel/Kconfig b/drivers/rekernel/Kconfig
+--- a/drivers/rekernel/Kconfig
++++ b/drivers/rekernel/Kconfig
+@@ -1,27 +1,9 @@
+-menu "Re:Kernel"
+-
++# SPDX-License-Identifier: GPL-2.0
+ config REKERNEL
+-	bool "Re:Kernel module"
+-	depends on MODULES
+-	default n
++	bool "Re:Kernel (Android vendor hooks and Generic Netlink)"
++	depends on ANDROID_VENDOR_HOOKS && ANDROID_BINDER_IPC
++	depends on ANDROID_BINDER_IPC_RUST=m && TRACEPOINTS
++	depends on NETFILTER && INET && CGROUPS && FREEZER
+ 	help
+-	  Make tombstone users get a better experience.
+-	  Tips: Enabling this will build Re-Kernel as a module
+-
+-config REKERNEL_NETWORK
+-    bool "Re:Kernel NetReceive unfreeze support"
+-    depends on REKERNEL
+-    default n
+-    help
+-	  Allow ReKernel to listen to network activity then send signal to tombstone.
+-
+-config REKERNEL_LEGACY_NETLINK
+-    bool "Re:Kernel legacy raw-netlink transport"
+-    depends on REKERNEL
+-    default n
+-    help
+-	  Use the legacy raw-netlink transport (fixed family units 22-25, USER_PORT 100)
+-	  instead of the default Generic Netlink transport. Enable this only for
+-	  compatibility with an older userspace daemon that has not been updated to
+-	  resolve the "rekernel" Generic Netlink family by name.
+-endmenu
++	  Report Binder, signal and network events for frozen applications.
++	  Network notifications require userspace to register the target UIDs.
+diff --git a/drivers/rekernel/rekernel_internal.h b/drivers/rekernel/rekernel_internal.h
+--- a/drivers/rekernel/rekernel_internal.h
++++ b/drivers/rekernel/rekernel_internal.h
+@@ -68,6 +68,8 @@
+ 
+ /* ---- hook (un)registration ---- */
+ int register_binder(void);
++int rekernel_register_rust_binder(void);
++void rekernel_unregister_rust_binder(void);
+ void unregister_binder(void);
+ int register_signal(void);
+ void unregister_signal(void);
+diff --git a/drivers/rekernel/rekernel_netlink.c b/drivers/rekernel/rekernel_netlink.c
+--- a/drivers/rekernel/rekernel_netlink.c
++++ b/drivers/rekernel/rekernel_netlink.c
+@@ -40,7 +40,8 @@
+ 
+ bool rekernel_netlink_ready(void)
+ {
+-	return rekernel_genl_registered;
++	return READ_ONCE(rekernel_genl_registered) &&
++	       genl_has_listeners(&rekernel_genl_family, &init_net, 0) > 0;
+ }
+ 
+ /* user -> kernel: add a uid to the network monitor hashmap. */
+@@ -111,10 +112,12 @@
+ static const struct genl_ops rekernel_genl_ops[] = {
+ 	{
+ 		.cmd  = REKERNEL_C_ADD_MONITOR_NET,
++		.flags = GENL_ADMIN_PERM,
+ 		.doit = rekernel_genl_add_monitor_net,
+ 	},
+ 	{
+ 		.cmd  = REKERNEL_C_DEL_MONITOR_NET,
++		.flags = GENL_ADMIN_PERM,
+ 		.doit = rekernel_genl_del_monitor_net,
+ 	},
+ 	{
+@@ -124,7 +127,7 @@
+ };
+ 
+ static const struct genl_multicast_group rekernel_genl_mcgrps[] = {
+-	{ .name = REKERNEL_GENL_MCGRP_NAME },
++	{ .name = REKERNEL_GENL_MCGRP_NAME, .flags = GENL_MCAST_CAP_NET_ADMIN },
+ };
+ 
+ static struct genl_family rekernel_genl_family = {
+@@ -348,7 +351,7 @@
+ 		pr_err("Failed to register Re:Kernel genl family!\n");
+ 		return LINE_ERROR;
+ 	}
+-	rekernel_genl_registered = true;
++	WRITE_ONCE(rekernel_genl_registered, true);
+ 
+ 	pr_info("Registered Re:Kernel genl family! ID: %d\n", rekernel_genl_family.id);
+ #endif
+@@ -363,7 +366,7 @@
+ #else
+ 	if (rekernel_genl_registered) {
+ 		genl_unregister_family(&rekernel_genl_family);
+-		rekernel_genl_registered = false;
+-	}
+-#endif
+-}
++		WRITE_ONCE(rekernel_genl_registered, false);
++	}
++#endif
++}
+diff --git a/drivers/rekernel/rekernel_netfilter.c b/drivers/rekernel/rekernel_netfilter.c
+--- a/drivers/rekernel/rekernel_netfilter.c
++++ b/drivers/rekernel/rekernel_netfilter.c
+@@ -36,7 +36,8 @@
+ {
+ 	struct uid_info *entry;
+ 
+-	hash_for_each_possible_rcu(rekernel_net_uid_map, entry, hnode, uid) {
++	hash_for_each_possible_rcu(rekernel_net_uid_map, entry, hnode, uid,
++				   lockdep_is_held(&rekernel_net_uid_mutex)) {
+ 		if (entry->uid == uid)
+ 			return true;
+ 	}
+@@ -75,10 +76,8 @@
+ 
+ static inline uid_t line_sock2uid(struct sock *sk)
+ {
+-	if (sk && sk->sk_socket)
+-		return SOCK_INODE(sk->sk_socket)->i_uid.val;
+-	else
+-		return 0;
++	/* Protect sk_socket across a concurrent close. */
++	return sock_i_uid(sk).val;
+ }
+ 
+ static unsigned int rekernel_pkg_ipv4_ipv6_in(void *priv, struct sk_buff *socket_buffer,
+@@ -94,7 +93,7 @@
+   int data_len = 0;
+   bool monitored;
+ 
+-  if (!socket_buffer || !socket_buffer->len || !state)
+-   return NF_ACCEPT;
++	if (!socket_buffer || !socket_buffer->len || !state || !rekernel_netlink_ready())
++		return NF_ACCEPT;
+ 
+   hook = state->hook;

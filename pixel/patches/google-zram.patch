@@ -1,0 +1,430 @@
+Subject: [PATCH] zram: build the Google Pixel driver inside the GKI
+
+Use the Pixel CPU backend with isolated streams for each device and
+priority. Register the Android hooks once for the built-in driver. Read
+the allocator statistics from the sleepable meminfo path.
+
+---
+diff --git a/drivers/block/zram/Makefile b/drivers/block/zram/Makefile
+--- a/drivers/block/zram/Makefile
++++ b/drivers/block/zram/Makefile
+@@ -10,4 +10,8 @@
+ zram-$(CONFIG_ZRAM_BACKEND_842)		+= backend_842.o
+ zram-$(CONFIG_ZRAM_ANDROID_IOCTL)	+= zram_ioctl.o
+ 
++ifeq ($(CONFIG_ZRAM_GS),y)
++obj-y += gs/
++else
+ obj-$(CONFIG_ZRAM)	+=	zram.o
++endif
+diff --git a/drivers/block/zram/gs/Kconfig b/drivers/block/zram/gs/Kconfig
+--- a/drivers/block/zram/gs/Kconfig
++++ b/drivers/block/zram/gs/Kconfig
+@@ -1,7 +1,7 @@
+ # SPDX-License-Identifier: GPL-2.0
+ config ZRAM_GS
+-	tristate "Compressed RAM block device support"
+-	depends on BLOCK && SYSFS && MMU
++	bool "Google Pixel compressed RAM block device"
++	depends on ZRAM=y
+ 	select ZSMALLOC
+ 	help
+ 	  Creates virtual block devices called /dev/zramX (X = 0, 1, ...).
+@@ -15,21 +15,12 @@
+ 	  See Documentation/admin-guide/blockdev/zram.rst for more information.
+ 
+ config ZCOMP_CPU
+-	tristate "CPU compression"
++	bool "CPU compression"
+ 	depends on ZRAM_GS
+ 	default n
+ 	help
+ 	  Support CPU compressor. User should configuire it via echo
+ 	  "lzo" > /sys/block/zramX/comp_algorithm
+-
+-config ZCOMP_EH
+-	tristate "Support Emerald Hill HW compressor"
+-	depends on ZRAM_GS
+-	select GOOGLE_EH
+-	default n
+-	help
+-	  Support Emerald Hill HW compressor. User should configure it via
+-	  echo "lz77eh" > /sys/block/zramX/comp_algorithm
+ 
+ config ZRAM_GS_BACKEND_LZO
+ 	bool "lzo and lzo-rle compression support"
+diff --git a/drivers/block/zram/gs/zcomp_cpu.c b/drivers/block/zram/gs/zcomp_cpu.c
+--- a/drivers/block/zram/gs/zcomp_cpu.c
++++ b/drivers/block/zram/gs/zcomp_cpu.c
+@@ -1,6 +1,7 @@
+ // SPDX-License-Identifier: GPL-2.0
+ 
+ #include <linux/module.h>
++#include <linux/pixel_zram.h>
+ #include <linux/crypto.h>
+ #include <linux/highmem.h>
+ #include <linux/cpuhotplug.h>
+@@ -214,7 +215,7 @@
+ 
+ 	ret = cpuhp_state_add_instance(CPUHP_ZCOMP_PREPARE, &comp->node);
+ 	if (ret < 0)
+-		goto free_zstrm;
++		goto cleanup;
+ 
+ 	zcomp_cpu->prio = comp->prio;
+ 	__module_get(THIS_MODULE);
+@@ -222,7 +223,6 @@
+ 
+ cleanup:
+ 	zcomp_cpu->ops->release_params(comp->params);
+-free_zstrm:
+ 	free_percpu(zcomp_cpu->zstrm);
+ free_zcomp_cpu:
+ 	kfree(zcomp_cpu);
+@@ -277,6 +277,8 @@
+ 	return 0;
+ }
+ 
++bool zcomp_cpu_builtin_ready __ro_after_init;
++
+ static int __init zcomp_cpu_init(void)
+ {
+ 	int ret;
+@@ -304,11 +306,13 @@
+ 	if (ret)
+ 		goto out;
+ 
+-	return ret;
++	zcomp_cpu_builtin_ready = true;
++	return 0;
+ 
+ out:
+-	for (i = i - 1; i >= 0; i--)
+-		zcomp_unregister(backends[i]->name);
++	while (i--)
++		if (backends[i])
++			zcomp_unregister(backends[i]->name);
+ 
+ 	return ret;
+ }
+diff --git a/drivers/block/zram/gs/zram_drv.h b/drivers/block/zram/gs/zram_drv.h
+--- a/drivers/block/zram/gs/zram_drv.h
++++ b/drivers/block/zram/gs/zram_drv.h
+@@ -175,6 +175,7 @@
+ };
+ 
+ bool init_done(struct zram *zram);
++bool zram_is_disk(const struct gendisk *disk);
+ 
+ #if defined CONFIG_ZRAM_GS_WRITEBACK || defined CONFIG_ZRAM_GS_MULTI_COMP
+ 
+diff --git a/fs/proc/meminfo.c b/fs/proc/meminfo.c
+--- a/fs/proc/meminfo.c
++++ b/fs/proc/meminfo.c
+@@ -18,6 +18,7 @@
+ #include <linux/cma.h>
+ #endif
+ #include <linux/zswap.h>
++#include <linux/pixel_zram.h>
+ #include <trace/hooks/mm.h>
+ #include <asm/page.h>
+ #include "internal.h"
+@@ -160,6 +161,10 @@
+ 	show_val_kb(m, "CmaFree:        ",
+ 		    global_zone_page_state(NR_FREE_CMA_PAGES));
+ #endif
++#ifdef CONFIG_ZRAM_GS
++	/* zram_meminfo_pages() takes sleeping locks, unlike a tracepoint. */
++	show_val_kb(m, "Zram:           ", zram_meminfo_pages());
++#endif
+ 	trace_android_vh_meminfo_proc_show(m);
+ 	trace_android_rvh_meminfo_proc_show(m);
+ 
+diff --git a/drivers/block/zram/gs/zram_vh.h b/drivers/block/zram/gs/zram_vh.h
+--- a/drivers/block/zram/gs/zram_vh.h
++++ b/drivers/block/zram/gs/zram_vh.h
+@@ -6,11 +6,9 @@
+ #include "zram_drv.h"
+ 
+ #if IS_ENABLED(CONFIG_ZRAM_GS_VENDOR_HOOK)
+-int zram_vh_init(struct zram *zram);
+-int zram_vh_deinit(struct zram *zram);
++int zram_vh_init(void);
+ #else
+-static inline int zram_vh_init(struct zram *zram) { return 0; }
+-static inline int zram_vh_deinit(struct zram *zram) { return 0; }
++static inline int zram_vh_init(void) { return 0; }
+ #endif
+ 
+ #endif /* _ZRAM_VH_H_ */
+diff --git a/drivers/block/zram/gs/zram_vh.c b/drivers/block/zram/gs/zram_vh.c
+--- a/drivers/block/zram/gs/zram_vh.c
++++ b/drivers/block/zram/gs/zram_vh.c
+@@ -33,10 +33,12 @@
+ 	struct zram *zram;
+ 	int ret;
+ 
+-	if (PageTransHuge(page))
++	if (PageTransHuge(page) || !bdev || !zram_is_disk(bdev->bd_disk))
+ 		return;
+ 
+ 	zram = bdev->bd_disk->private_data;
++	if (unlikely(sector >= get_capacity(bdev->bd_disk)))
++		return;
+ 	index = sector >> SECTORS_PER_PAGE_SHIFT;
+ 
+ 	ret = zram_read_page(zram, page, index, NULL);
+@@ -58,22 +60,22 @@
+ 			       unsigned long *same,
+ 			       unsigned long *huge)
+ {
+-	struct zram *zram = (struct zram *)data;
++	struct zram *zram;
+ 	struct swap_info_struct *sis;
+ 	unsigned long index;
+-	u64 nr_pages = zram->disksize >> PAGE_SHIFT;
+ 
+ 	/* prevent the swapoff race condition */
+ 	sis = get_swap_device(swpent);
+ 	if (unlikely(!sis))
+ 		return;
+ 
+-	if (unlikely(!sis->bdev || !sis->bdev->bd_disk ||
+-		     sis->bdev->bd_disk->private_data != zram))
++	/* The swap device reference pins this disk across hot removal. */
++	if (unlikely(!sis->bdev || !zram_is_disk(sis->bdev->bd_disk)))
+ 		goto unlock_swap_device;
+ 
++	zram = sis->bdev->bd_disk->private_data;
+ 	index = swp_offset(swpent);
+-	if (unlikely(index >= nr_pages))
++	if (unlikely(index >= (zram->disksize >> PAGE_SHIFT)))
+ 		goto unlock_swap_device;
+ 
+ 	if (mapcount >= 2)
+@@ -102,54 +104,31 @@
+ 			 unsigned long same,
+ 			 unsigned long huge)
+ {
+-	char str[128];
+-	char *p = str;
+-
+-	p += sprintf(p, "SwapShared:     %8lu kB\n", K(swap_shared));
+-	p += sprintf(p, "Writeback:      %8lu kB\n", K(writeback));
+-	p += sprintf(p, "Same:           %8lu kB\n", K(same));
+-	p += sprintf(p, "Huge:           %8lu kB\n", K(huge));
+-	seq_puts(m, str);
++	seq_printf(m, "SwapShared:     %8lu kB\n", K(swap_shared));
++	seq_printf(m, "Writeback:      %8lu kB\n", K(writeback));
++	seq_printf(m, "Same:           %8lu kB\n", K(same));
++	seq_printf(m, "Huge:           %8lu kB\n", K(huge));
+ }
+ 
+-int zram_vh_init(struct zram *zram)
++/*
++ * These hooks are global and this driver is built in. Register them once
++ * regardless of the number and lifetime of the zram disks.
++ */
++int __init zram_vh_init(void)
+ {
+-	int ret = 0;
++	int ret;
+ 
+ 	ret = register_trace_android_rvh_swap_read_folio_bdev_sync(
+ 		rvh_swap_read_folio_bdev_sync, NULL);
+-	if (ret) {
+-		pr_err("register swap_read_folio_bdev_sync failed\n");
++	if (ret)
++		pr_warn("Fast swap read unavailable (%d), using bio path\n", ret);
++
++	ret = register_trace_android_vh_smaps_pte_entry(vh_smaps_pte_entry, NULL);
++	if (ret)
+ 		return ret;
+-	}
+ 
+-	ret = register_trace_android_vh_smaps_pte_entry(vh_smaps_pte_entry,
+-							zram);
+-	if (ret) {
+-		pr_err("register vh_smaps_pte_entry failed\n");
+-		return ret;
+-	}
+-
+-	ret = register_trace_android_vh_show_smap(vh_show_smap, zram);
++	ret = register_trace_android_vh_show_smap(vh_show_smap, NULL);
+ 	if (ret)
+-		pr_err("register vh_show_smap failed\n");
+-
++		unregister_trace_android_vh_smaps_pte_entry(vh_smaps_pte_entry, NULL);
+ 	return ret;
+ }
+-
+-int zram_vh_deinit(struct zram *zram)
+-{
+-	int ret = 0;
+-
+-	ret = unregister_trace_android_vh_smaps_pte_entry(vh_smaps_pte_entry,
+-							  zram);
+-	if (ret)
+-		pr_err("unregister vh_smaps_pte_entry failed\n");
+-
+-	ret = unregister_trace_android_vh_show_smap(vh_show_smap, zram);
+-	if (ret)
+-		pr_err("unregister vh_show_smap failed\n");
+-
+-	return ret;
+-}
+-
+diff --git a/drivers/block/zram/gs/zram_drv.c b/drivers/block/zram/gs/zram_drv.c
+--- a/drivers/block/zram/gs/zram_drv.c
++++ b/drivers/block/zram/gs/zram_drv.c
+@@ -35,7 +35,7 @@
+ #include <linux/part_stat.h>
+ #include <linux/kernel_read_file.h>
+ #include <linux/swap.h>
+-#include <soc/google/meminfo.h>
++#include <linux/pixel_zram.h>
+ 
+ #include "zram_drv.h"
+ #include "zram_vh.h"
+@@ -49,12 +49,17 @@
+ static DEFINE_MUTEX(zram_index_mutex);
+ 
+ static int zram_major;
+-static const char *default_compressor = "lz4";
++static const char *default_compressor = CONFIG_ZRAM_GS_DEF_COMP;
+ 
+ /* Module params (documentation at end) */
+ static unsigned int num_devices = 1;
+ 
+ static const struct block_device_operations zram_devops;
++
++bool zram_is_disk(const struct gendisk *disk)
++{
++	return disk && disk->fops == &zram_devops;
++}
+ 
+ static void zram_free_page(struct zram *zram, size_t index);
+ 
+@@ -3682,7 +3687,6 @@
+ 		goto out_cleanup_disk;
+ 
+ 	zram_debugfs_register(zram);
+-	zram_vh_init(zram);
+ 
+ 	pr_info("Added device: %s\n", zram->disk->disk_name);
+ 	return device_id;
+@@ -3712,7 +3716,6 @@
+ 	mutex_unlock(&zram->disk->open_mutex);
+ 
+ 	zram_debugfs_unregister(zram);
+-	zram_vh_deinit(zram);
+ 
+ 	if (claimed) {
+ 		/*
+@@ -3843,7 +3846,7 @@
+ 	return 0;
+ }
+ 
+-static unsigned long zram_meminfo_size(void *private)
++unsigned long zram_meminfo_pages(void)
+ {
+ 	unsigned long pages = 0;
+ 
+@@ -3851,13 +3854,17 @@
+ 	idr_for_each(&zram_index_idr, &zram_meminfo_cb, &pages);
+ 	mutex_unlock(&zram_index_mutex);
+ 
+-	return pages << (PAGE_SHIFT - 10);
+-}
+-
+-static struct meminfo zram_meminfo = {
+-	.name = "Zram",
+-	.size_kb = zram_meminfo_size,
+-};
++	return pages;
++}
++
++bool zram_gs_builtin_ready __ro_after_init;
++
++bool pixel_zram_builtin(const char *name)
++{
++	return (zs_builtin_ready && !strcmp(name, "zsmalloc")) ||
++	       (zcomp_cpu_builtin_ready && !strcmp(name, "zcomp_gs_cpu")) ||
++	       (zram_gs_builtin_ready && !strcmp(name, "zram_gs"));
++}
+ 
+ static int __init zram_init(void)
+ {
+@@ -3889,7 +3896,10 @@
+ 		num_devices--;
+ 	}
+ 
+-	register_meminfo(&zram_meminfo);
++	ret = zram_vh_init();
++	if (ret)
++		pr_warn("Unable to register Zram smaps hooks: %d\n", ret);
++	zram_gs_builtin_ready = true;
+ 
+ 	return 0;
+ 
+@@ -3906,6 +3916,9 @@
+ module_init(zram_init);
+ module_exit(zram_exit);
+ 
++/* Preserve Android's zram.* parameter names in the built-in driver. */
++#undef MODULE_PARAM_PREFIX
++#define MODULE_PARAM_PREFIX "zram."
+ module_param(num_devices, uint, 0);
+ MODULE_PARM_DESC(num_devices, "Number of pre-created zram devices");
+ 
+diff --git a/drivers/block/zram/gs/zcomp.c b/drivers/block/zram/gs/zcomp.c
+--- a/drivers/block/zram/gs/zcomp.c
++++ b/drivers/block/zram/gs/zcomp.c
+@@ -246,6 +246,7 @@
+ void zcomp_destroy(struct zcomp *comp)
+ {
+ 	comp->op->destroy(comp);
++	kfree(comp);
+ }
+ 
+ /*
+@@ -259,22 +260,33 @@
+ struct zcomp *zcomp_create(const char *algo_name, struct zcomp_params *params,
+ 			   struct zram *zram, u32 prio)
+ {
+-	struct zcomp *comp;
++	struct zcomp *comp, *backend;
+ 	int error;
+ 
+ 	down_read(&zcomp_rwsem);
+-	comp = find_zcomp(algo_name);
++	backend = find_zcomp(algo_name);
++	if (!backend) {
++		up_read(&zcomp_rwsem);
++		return ERR_PTR(-EINVAL);
++	}
++
++	/*
++	 * Devices and slow-path slots may select the same algorithm. Never
++	 * share their per-CPU streams, parameters or CPU hotplug nodes.
++	 */
++	comp = kzalloc(sizeof(*comp), GFP_KERNEL);
+ 	if (!comp) {
+ 		up_read(&zcomp_rwsem);
+-		return ERR_PTR(-EINVAL);
+-	}
+-
+-	/* assign the params before comp->op->create */
++		return ERR_PTR(-ENOMEM);
++	}
++	strscpy(comp->algo_name, backend->algo_name);
++	comp->op = backend->op;
+ 	comp->params = params;
+ 	comp->prio = prio;
+ 
+ 	error = comp->op->create(comp, algo_name);
+ 	if (error) {
++		kfree(comp);
+ 		up_read(&zcomp_rwsem);
+ 		return ERR_PTR(error);
+ 	}

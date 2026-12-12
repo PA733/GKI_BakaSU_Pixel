@@ -1,0 +1,18 @@
+Subject: [PATCH] fs: use normal kernel code generation for NoMount
+
+Honor the GKI optimization and stack protection choices when building
+the pinned NoMount driver. Retain its source compatibility flags.
+
+---
+diff --git a/fs/nomount/Makefile b/fs/nomount/Makefile
+--- a/fs/nomount/Makefile
++++ b/fs/nomount/Makefile
+@@ -18,7 +18,7 @@
+ endif
+ 
+ obj-$(CONFIG_NOMOUNT) += nomount.o
+-ccflags-y += -std=gnu11 -Wno-declaration-after-statement -O3 -fno-stack-protector
++ccflags-y += -std=gnu11 -Wno-declaration-after-statement
+ 
+ ifeq ($(shell grep -qE '\(\*[[:space:]]*__get\)' $(srctree)/include/linux/xattr.h 2>/dev/null && echo 1 || echo 0),1)
+ ccflags-y += -DNM_HAS_XATTR__GET

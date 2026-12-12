@@ -1,16 +1,19 @@
 import copy
+import gzip
 import os
 from pathlib import Path
 import shutil
 import struct
 import subprocess
+import sys
 import tempfile
 import unittest
 
+from scripts.pixel_ota import unpack_kernel
 from scripts.prepare_pixel_zram import (
-    Entry, Elf, LEGACY_LZ4, align, lz4, make_boot, make_vendor_boot,
+    Entry, Elf, align, lz4, make_boot, make_vendor_boot,
     padded, patch_ramdisk, read_cpio, vendor_parts, write_cpio, verify_module_signature,
-    avb_metadata, refresh_avb_footer,
+    avb_metadata, check_backup_pair, refresh_avb_footer, repack_vendor, vendor_entries, verified_certificate,
 )
 
 
@@ -36,6 +39,34 @@ def stock_entries():
 
 
 class RamdiskTests(unittest.TestCase):
+    def test_builtin_removes_only_the_three_replaced_modules(self):
+        before = stock_entries()
+        after = patch_ramdisk(copy.deepcopy(before), None, builtin=True)
+        result = {e.name: e for e in read_cpio(write_cpio(after))}
+        self.assertEqual(len(after), len(before) - 3)
+        self.assertEqual(result["lib/modules/other.ko"], before[3])
+        self.assertEqual(result["lib/modules/current"], before[-2])
+        for name in ("zsmalloc.ko", "zram_gs.ko", "zcomp_gs_cpu.ko", "zram.ko"):
+            self.assertNotIn("lib/modules/" + name, result)
+        self.assertEqual(result["lib/modules/modules.load"].data, b"other.ko\n")
+        self.assertEqual(result["lib/modules/modules.dep"].data, b"/lib/modules/other.ko:\n")
+        self.assertEqual(result["lib/modules/modules.softdep"].data, b"softdep other pre: unrelated\n")
+        self.assertEqual(result["lib/modules/modules.alias"].data, b"alias other_device other\n")
+
+    def test_builtin_rejects_module_mixing_and_unknown_consumers(self):
+        with self.assertRaises(ValueError):
+            patch_ramdisk(stock_entries(), b"zram.ko", builtin=True)
+        with self.assertRaises(ValueError):
+            patch_ramdisk(stock_entries(), None)
+        entries = stock_entries()
+        next(e for e in entries if e.name.endswith("modules.dep")).data += b"other.ko: zsmalloc.ko\n"
+        with self.assertRaisesRegex(ValueError, "Another module depends"):
+            patch_ramdisk(entries, None, builtin=True)
+        entries = stock_entries()
+        entries.insert(0, entry("lib/modules/modules.load.extra", b"zram_gs.ko\n"))
+        with self.assertRaisesRegex(ValueError, "Unresolved"):
+            patch_ramdisk(entries, None, builtin=True)
+
     def test_round_trip_preserves_file_metadata_and_symlink(self):
         entries = stock_entries()
         self.assertEqual(read_cpio(write_cpio(entries)), entries)
@@ -148,6 +179,15 @@ class ModuleSignatureTests(unittest.TestCase):
     def test_matching_embedded_certificate_verifies(self):
         verify_module_signature(self.module, b"Image prefix" + self.certificates[0])
 
+    def test_all_modules_must_match_one_embedded_certificate(self):
+        image = b"Image prefix" + b"".join(reversed(self.certificates))
+        pem = verified_certificate(image, [self.module, self.module])
+        self.assertIn("BEGIN CERTIFICATE", pem)
+        with self.assertRaisesRegex(ValueError, "does not verify"):
+            verified_certificate(image, [self.module, b"modified" + self.module])
+        with self.assertRaisesRegex(ValueError, "Missing signed modules"):
+            verified_certificate(image, [])
+
     def test_different_build_key_is_rejected(self):
         with self.assertRaisesRegex(ValueError, "does not verify"):
             verify_module_signature(self.module, b"Image prefix" + self.certificates[1])
@@ -197,10 +237,16 @@ class BootImageTests(unittest.TestCase):
             vendor_parts(original)
 
     def test_boot_replaces_kernel_preserves_ramdisk_and_drops_signatures(self):
-        for compressed in (False, True):
-            with self.subTest(compressed=compressed):
+        codecs = {
+            "raw": lambda data: data,
+            "legacy": lz4,
+            "frame": lambda data: subprocess.run(["lz4", "-c"], input=data, check=True, capture_output=True).stdout,
+            "gzip": gzip.compress,
+        }
+        for kind, encode in codecs.items():
+            with self.subTest(compression=kind):
                 old_kernel = b"MZ" + bytes(54) + b"ARM\x64" + b"old" * 2300
-                kernel = lz4(old_kernel) if compressed else old_kernel
+                kernel = encode(old_kernel)
                 ramdisk = b"preserve this init ramdisk"
                 header = bytearray(1584)
                 header[:8] = b"ANDROID!"
@@ -214,7 +260,8 @@ class BootImageTests(unittest.TestCase):
                 result = make_boot(original, new_kernel)
                 size = struct.unpack_from("<I", result, 8)[0]
                 packed = result[4096:4096 + size]
-                self.assertEqual(lz4(packed, True) if compressed else packed, new_kernel)
+                self.assertEqual(packed[:2 if kind == "gzip" else 4], kernel[:2 if kind == "gzip" else 4])
+                self.assertEqual(unpack_kernel(result), new_kernel)
                 start = 4096 + align(size, 4096)
                 self.assertEqual(result[start:start + len(ramdisk)], ramdisk)
                 self.assertEqual(struct.unpack_from("<I", result, 1580)[0], 0)
@@ -244,6 +291,40 @@ class AvbMetadataTests(unittest.TestCase):
                         "--salt", "aa" * 32], check=True, capture_output=True)
         self.original = path.read_bytes()
 
+    def boot_backup(self, *fingerprints):
+        path = self.root / "boot.img"
+        path.write_bytes(bytes(4096))
+        args = [self.tool, "add_hash_footer", "--image", path, "--partition_name", "boot",
+                "--partition_size", str(1024 * 1024), "--algorithm", "NONE"]
+        for value in fingerprints:
+            args.extend(["--prop", f"com.android.build.boot.fingerprint:{value}"])
+        subprocess.run(args, check=True, capture_output=True)
+        return path
+
+    def test_backup_pair_compares_the_complete_fingerprint(self):
+        same = self.boot_backup("test/device:17/build:user")
+        check_backup_pair(same.read_bytes(), self.original)
+        for other in ("test/another:17/build:user", "test/device:17/older:user"):
+            with self.subTest(other=other), self.assertRaisesRegex(ValueError, "fingerprints differ"):
+                check_backup_pair(self.boot_backup(other).read_bytes(), self.original)
+
+    def test_missing_empty_or_duplicate_fingerprint_is_rejected(self):
+        value = "test/device:17/build:user"
+        for props in ((), ("",), (value, value)):
+            with self.subTest(props=props), self.assertRaisesRegex(ValueError, "one nonempty"):
+                check_backup_pair(self.boot_backup(*props).read_bytes(), self.original)
+
+    def test_cli_rejects_mixed_backups_before_modifying_the_bundle_or_output(self):
+        script = Path(__file__).resolve().parents[1] / "scripts/prepare_pixel_zram.py"
+        output = self.root / "output"
+        proc = subprocess.run([sys.executable, script, "--bundle", self.root / "unused",
+                               "--vendor-kernel-boot", self.root / "vendor_kernel_boot.img",
+                               "--boot", self.boot_backup("test/device:17/other:user"),
+                               "--output", output], capture_output=True, text=True)
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("fingerprints differ", proc.stderr)
+        self.assertFalse(output.exists())
+
     def test_footer_refresh_preserves_metadata_and_verifies_new_hash(self):
         entries = read_cpio(lz4(vendor_parts(self.original)[2][0], True))
         changed = write_cpio(patch_ramdisk(entries, b"replacement module"))
@@ -255,6 +336,37 @@ class AvbMetadataTests(unittest.TestCase):
         self.assertEqual(metadata, avb_metadata(self.original, "vendor_kernel_boot"))
         self.assertEqual(metadata["rollback"], 1700000000)
         self.assertEqual(metadata["props"], ["com.android.build.vendor_kernel_boot.fingerprint:test/device:17/build:user"])
+
+    def test_boot_hash_covers_the_replaced_payload(self):
+        old = b"MZ" + bytes(54) + b"ARM\x64" + b"old" * 2048
+        new = old.replace(b"old", b"new-kernel")
+        header = bytearray(4096)
+        header[:8] = b"ANDROID!"
+        struct.pack_into("<I", header, 8, len(old))
+        struct.pack_into("<I", header, 20, 1584)
+        struct.pack_into("<I", header, 40, 4)
+        path = self.root / "boot.img"
+        path.write_bytes(header + padded(old, 4096))
+        subprocess.run([self.tool, "add_hash_footer", "--image", path, "--partition_name", "boot",
+                        "--partition_size", str(1024 * 1024), "--algorithm", "NONE",
+                        "--rollback_index", "9", "--salt", "11" * 32], check=True, capture_output=True)
+        original = path.read_bytes()
+        result = refresh_avb_footer(make_boot(original, new), original, "boot", self.tool)
+        self.assertEqual(unpack_kernel(result), new)
+        self.assertEqual(avb_metadata(result, "boot"), avb_metadata(original, "boot"))
+        path.write_bytes(result[:4096] + b"X" + result[4097:])
+        run = subprocess.run([self.tool, "verify_image", "--image", path], capture_output=True)
+        self.assertNotEqual(run.returncode, 0)
+
+    def test_builtin_vendor_footer_and_ramdisk_roundtrip(self):
+        entries = vendor_entries(self.original)
+        result = repack_vendor(self.original, entries, None, self.tool, builtin=True)
+        paths = {entry.name for entry in vendor_entries(result)}
+        self.assertNotIn("lib/modules/zram_gs.ko", paths)
+        self.assertNotIn("lib/modules/zsmalloc.ko", paths)
+        self.assertIn("lib/modules/other.ko", paths)
+        self.assertEqual(avb_metadata(result, "vendor_kernel_boot"),
+                         avb_metadata(self.original, "vendor_kernel_boot"))
 
     def test_wrong_partition_backup_is_rejected(self):
         with self.assertRaisesRegex(ValueError, "does not match"):

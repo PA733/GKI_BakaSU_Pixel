@@ -1,0 +1,49 @@
+Subject: [PATCH] sched/fair: add capacity-aware CASS wake placement
+
+Preserve valid vendor choices by default. For other wakeups, allow CASS
+to choose from the active affinity mask with the existing wake context.
+
+---
+diff --git a/init/Kconfig b/init/Kconfig
+--- a/init/Kconfig
++++ b/init/Kconfig
+@@ -848,6 +848,15 @@
+ 	bool
+ 
+ menu "Scheduler features"
++
++config SCHED_CASS
++	bool "Capacity Aware Superset Scheduler for fair tasks"
++	depends on SMP && SYSCTL && UCLAMP_TASK && CPU_IDLE
++	help
++	  Consider CPU capacity, utilization, idle exit cost and task
++	  affinity when selecting a CPU for a waking fair task. Honor valid
++	  Android vendor choices by default. The kernel.sched_cass sysctl
++	  selects the placement policy at runtime.
+ 
+ config UCLAMP_TASK
+ 	bool "Enable utilization clamping for RT/FAIR tasks"
+diff --git a/kernel/sched/fair.c b/kernel/sched/fair.c
+--- a/kernel/sched/fair.c
++++ b/kernel/sched/fair.c
+@@ -8814,6 +8814,10 @@
+ 	return target;
+ }
+ 
++#ifdef CONFIG_SCHED_CASS
++#include "cass.h"
++#endif
++
+ /*
+  * select_task_rq_fair: Select target runqueue for the waking task in domains
+  * that have the relevant SD flag set. In practice, this is SD_BALANCE_WAKE,
+@@ -8841,6 +8845,9 @@
+ 		sync_entity_load_avg(&p->se);
+ 	trace_android_rvh_select_task_rq_fair(p, prev_cpu, sd_flag,
+ 			wake_flags, &target_cpu);
++#ifdef CONFIG_SCHED_CASS
++	target_cpu = cass_select_task_rq_fair(p, prev_cpu, wake_flags, target_cpu);
++#endif
+ 	if (target_cpu >= 0)
+ 		return target_cpu;
+ 

@@ -1,0 +1,19 @@
+Subject: [PATCH] mm: configure the initial MGLRU protection window
+
+Start with a half-second protection window. Keep the upstream min_ttl_ms
+sysfs control so userspace can change it.
+
+---
+diff --git a/mm/vmscan.c b/mm/vmscan.c
+--- a/mm/vmscan.c
++++ b/mm/vmscan.c
+@@ -4296,7 +4296,8 @@
+ }
+ 
+ /* to protect the working set of the last N jiffies */
+-static unsigned long lru_gen_min_ttl __read_mostly;
++/* Protect the most recent 500 ms. Userspace can override min_ttl_ms. */
++static unsigned long lru_gen_min_ttl __read_mostly = HZ / 2;
+ 
+ static void lru_gen_age_node(struct pglist_data *pgdat, struct scan_control *sc)
+ {

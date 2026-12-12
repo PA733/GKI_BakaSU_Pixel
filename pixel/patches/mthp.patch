@@ -1,0 +1,29 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+Subject: [PATCH] mm: enable 64KB anonymous mTHP by default for ARM64 contpte
+
+On 4KB-page ARM64 systems with CONFIG_ARM64_CONTPTE enabled, 64KB
+(order-4) anonymous multi-size THP uses hardware contiguous PTEs to
+provide 16x TLB reach without the memory bloat or compaction stalls of
+2MB THP always mode. Enable 64KB anonymous mTHP by default when no
+thp_anon= command-line override is provided, while keeping PMD-sized
+THP set to inherit the global madvise policy.
+
+---
+diff --git a/mm/huge_memory.c b/mm/huge_memory.c
+--- a/mm/huge_memory.c
++++ b/mm/huge_memory.c
+@@ -757,8 +757,13 @@ static int __init hugepage_init_sysfs(struct kobject **hugepage_kobj)
+ 	 * disable all other sizes. powerpc's PMD_ORDER isn't a compile-time
+ 	 * constant so we have to do this here.
+ 	 */
+-	if (!anon_orders_configured)
++	if (!anon_orders_configured) {
+ 		huge_anon_orders_inherit = BIT(PMD_ORDER);
++#if PAGE_SHIFT < 16
++		if (THP_ORDERS_ALL_ANON & BIT(16 - PAGE_SHIFT))
++			huge_anon_orders_always = BIT(16 - PAGE_SHIFT);
++#endif
++	}
+ 
+ 	*hugepage_kobj = kobject_create_and_add("transparent_hugepage", mm_kobj);
+ 	if (unlikely(!*hugepage_kobj)) {

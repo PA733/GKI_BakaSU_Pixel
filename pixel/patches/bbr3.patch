@@ -1,0 +1,67 @@
+Subject: [PATCH] tcp: keep BBRv3 state private to each socket
+
+Keep the GKI congestion control storage size. Distinguish the owner of a
+state pointer copied by socket cloning and fall back to built-in Reno if
+a new state cannot be allocated.
+
+---
+diff --git a/net/ipv4/tcp_bbr3.c b/net/ipv4/tcp_bbr3.c
+--- a/net/ipv4/tcp_bbr3.c
++++ b/net/ipv4/tcp_bbr3.c
+@@ -71,7 +71,19 @@
+ struct bbr;
+ 
+ /* Keep ICSK_CA_PRIV_SIZE stock (104B) for GKI KMI; store pointer in slot */
+-#define bbr_ca(sk) (*(struct bbr **)inet_csk_ca(sk))
++struct bbr3_slot {
++	const struct sock *owner;
++	struct bbr *state;
++};
++
++/* A cloned child must never reuse or release the listener's private state. */
++static inline struct bbr *bbr_ca(const struct sock *sk)
++{
++	const struct bbr3_slot *slot = inet_csk_ca(sk);
++
++	BUILD_BUG_ON(sizeof(*slot) > ICSK_CA_PRIV_SIZE);
++	return slot->owner == sk ? slot->state : NULL;
++}
+ 
+ /* 6.12 does not raise this event; the TLP-recovery branch stays inactive */
+ #define BBR3_EVENT_TLP_RECOVERY ((enum tcp_ca_event)99)
+@@ -2135,14 +2147,19 @@
+ {
+ 	struct tcp_sock *tp = tcp_sk(sk);
+ 	(void)tp;
+-	struct bbr **slot = (struct bbr **)inet_csk_ca(sk);
+-	struct bbr *bbr = *slot;
++	struct bbr3_slot *slot = inet_csk_ca(sk);
++	struct bbr *bbr = bbr_ca(sk);
+ 
+ 	if (!bbr) {
+ 		bbr = kzalloc(sizeof(*bbr), GFP_ATOMIC);
+-		if (!bbr)
++		if (!bbr) {
++			/* No private state is required by built-in TCP Reno. */
++			memset(slot, 0, sizeof(*slot));
++			inet_csk(sk)->icsk_ca_ops = &tcp_reno;
+ 			return;
+-		*slot = bbr;
++		}
++		slot->owner = sk;
++		slot->state = bbr;
+ 	} else {
+ 		memset(bbr, 0, sizeof(*bbr));
+ 	}
+@@ -2394,8 +2411,10 @@
+ 
+ static void bbr3_release(struct sock *sk)
+ {
++	struct bbr3_slot *slot = inet_csk_ca(sk);
++
+ 	kfree(bbr_ca(sk));
+-	*(struct bbr **)inet_csk_ca(sk) = NULL;
++	memset(slot, 0, sizeof(*slot));
+ }
+ 
+ static struct tcp_congestion_ops tcp_bbr3_cong_ops __read_mostly = {

@@ -1,0 +1,70 @@
+Subject: [PATCH] zram: expose bounded ZSTD cold-page maintenance
+
+Run optional maintenance through the existing Pixel recompression path.
+Use the device initialization lock and respect other post-processing
+operations.
+
+---
+diff --git a/drivers/block/zram/gs/Kconfig b/drivers/block/zram/gs/Kconfig
+--- a/drivers/block/zram/gs/Kconfig
++++ b/drivers/block/zram/gs/Kconfig
+@@ -157,6 +157,16 @@
+ 	  compression is used when system is not under memory pressure, potentially
+ 	  saving more memory.
+ 
++config ZRAM_AUTO_RECOMPRESS
++	bool "Optional ZSTD maintenance for cold pages on zram0"
++	depends on ZRAM_GS_MULTI_COMP && ZRAM_GS_TRACK_ENTRY_ACTIME
++	depends on ZRAM_GS_BACKEND_ZSTD && ZCOMP_CPU
++	help
++	  Provide bounded, opt-in ZSTD recompression of cold pages on zram0.
++	  Keep the primary compressor and manual post-processing controls.
++	  A freezable worker runs only when explicitly enabled. Each pass
++	  scans a limited number of slots and skips active writeback.
++
+ config ZRAM_GS_ANDROID_IOCTL
+        bool "zram ioctl interface for Android"
+        depends on ZRAM_GS_WRITEBACK
+diff --git a/drivers/block/zram/gs/zram_drv.c b/drivers/block/zram/gs/zram_drv.c
+--- a/drivers/block/zram/gs/zram_drv.c
++++ b/drivers/block/zram/gs/zram_drv.c
+@@ -2937,7 +2937,7 @@
+ 	ssize_t ret;
+ 
+ 	prio = ZRAM_SECONDARY_COMP;
+-	prio_max = zram->num_active_comps;
++	prio_max = READ_ONCE(zram->num_active_comps);
+ 
+ 	args = skip_spaces(buf);
+ 	while (*args) {
+@@ -3568,6 +3568,9 @@
+ }
+ static DEVICE_ATTR_RW(algo_interleave);
+ #endif
++#endif
++#ifdef CONFIG_ZRAM_AUTO_RECOMPRESS
++#include "auto-recompress.h"
+ #endif
+ static DEVICE_ATTR_WO(algorithm_params);
+ 
+@@ -3606,6 +3609,10 @@
+ 	&dev_attr_algo_interleave.attr,
+ #endif
+ #endif
++#ifdef CONFIG_ZRAM_AUTO_RECOMPRESS
++	&dev_attr_auto_recompress.attr,
++	&dev_attr_auto_recompress_stat.attr,
++#endif
+ 	&dev_attr_algorithm_params.attr,
+ 	NULL,
+ };
+@@ -3900,6 +3907,9 @@
+ 	if (ret)
+ 		pr_warn("Unable to register Zram smaps hooks: %d\n", ret);
+ 	zram_gs_builtin_ready = true;
++#ifdef CONFIG_ZRAM_AUTO_RECOMPRESS
++	zram_auto_start();
++#endif
+ 
+ 	return 0;
+ 

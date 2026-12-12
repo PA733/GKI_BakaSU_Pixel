@@ -1,0 +1,35 @@
+Subject: [PATCH] irq: build opt-in capacity-aware IRQ balancing
+
+Integrate the SBalance worker without extending irq_desc. It moves
+eligible interrupts within their requested affinity only when enabled.
+
+---
+diff --git a/kernel/irq/Kconfig b/kernel/irq/Kconfig
+--- a/kernel/irq/Kconfig
++++ b/kernel/irq/Kconfig
+@@ -1,5 +1,15 @@
+ # SPDX-License-Identifier: GPL-2.0-only
+ menu "IRQ subsystem"
++
++config IRQ_SBALANCE
++	bool "SBalance capacity-aware IRQ balancing"
++	depends on SMP && GENERIC_IRQ_EFFECTIVE_AFF_MASK
++	help
++	  Allow opt-in distribution of movable interrupts. Disabled at boot.
++	  Only CPUs allowed by the original affinity are considered.
++	  The worker samples activity periodically and reports migrations
++	  and restores through /proc/lovers_sbalance.
++
+ # Options selectable by the architecture code
+ 
+ # Make sparse irq Kconfig switch below available
+diff --git a/kernel/irq/Makefile b/kernel/irq/Makefile
+--- a/kernel/irq/Makefile
++++ b/kernel/irq/Makefile
+@@ -17,5 +17,6 @@
+ obj-$(CONFIG_GENERIC_IRQ_IPI) += ipi.o
+ obj-$(CONFIG_GENERIC_IRQ_IPI_MUX) += ipi-mux.o
+ obj-$(CONFIG_SMP) += affinity.o
++obj-$(CONFIG_IRQ_SBALANCE) += sbalance.o
+ obj-$(CONFIG_GENERIC_IRQ_DEBUGFS) += debugfs.o
+ obj-$(CONFIG_GENERIC_IRQ_MATRIX_ALLOCATOR) += matrix.o
