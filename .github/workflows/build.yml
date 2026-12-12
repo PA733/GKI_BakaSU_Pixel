@@ -232,7 +232,7 @@ jobs:
           AVBTOOL=$GITHUB_WORKSPACE/kernel-build-tools/linux-x86/bin/avbtool
           MKBOOTIMG=$GITHUB_WORKSPACE/mkbootimg/mkbootimg.py
           UNPACK_BOOTIMG=$GITHUB_WORKSPACE/mkbootimg/unpack_bootimg.py
-          BOOT_SIGN_KEY_PATH=$GITHUB_WORKSPACE/kernel-build-tools/linux-x86/share/avb/testkey_rsa2048.pem
+          BOOT_SIGN_KEY_PATH=$RUNNER_TEMP/boot-sign-key.pem
           KSU_LATEST_COMMIT_DATE=未启用
           SUSFS_LATEST_COMMIT_DATE=未启用
           EOF
@@ -263,8 +263,8 @@ jobs:
       # ==================== 配置 ccache ====================
       # ccache 用于缓存编译结果，加速后续构建
       - name: 配置 ccache
+        if: inputs.pixel_profile == ''
         run: |
-          mkdir -p ~/.cache/bazel
           ccache --version
           ccache --max-size=2G
           ccache --set-config=compression=true
@@ -272,6 +272,7 @@ jobs:
 
       # ==================== 恢复 ccache 缓存 ====================
       - name: 恢复 ccache 缓存
+        if: inputs.pixel_profile == ''
         uses: actions/cache@v5
         with:
           path: ~/.ccache
@@ -288,7 +289,7 @@ jobs:
           path: |
             kernel-build-tools
             mkbootimg
-          key: toolchain-${{ runner.os }}-v1
+          key: toolchain-${{ runner.os }}-${{ runner.arch }}-main-kernel-build-2024-v2
 
       # ==================== 下载工具链 ====================
       # 从 AOSP 镜像下载内核构建工具和 mkbootimg
@@ -304,11 +305,15 @@ jobs:
       # 生成用于 boot.img 签名的 RSA 密钥
       - name: 生成签名密钥
         run: |
-          openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 > $BOOT_SIGN_KEY_PATH
+          openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 > "$BOOT_SIGN_KEY_PATH"
 
       # ==================== 配置 Git ====================
       - name: 配置 Git
         run: |
+          # 同机并行任务各自写入 Git 配置，保留 runner 原有的全局设置。
+          export GIT_CONFIG_GLOBAL="$RUNNER_TEMP/build.gitconfig"
+          echo "GIT_CONFIG_GLOBAL=$GIT_CONFIG_GLOBAL" >> "$GITHUB_ENV"
+          git config --global include.path "$HOME/.gitconfig"
           git config --global user.name "BuildBot"
           git config --global user.email "BuildGkiKernel@gmail.com"
 
@@ -429,6 +434,37 @@ jobs:
 
           $REPO --trace sync -c -j$(nproc --all) --no-tags --fail-fast
           echo "REMOTE_BRANCH=$REMOTE_BRANCH" >> $GITHUB_ENV
+
+      - name: 配置 Bazel 磁盘缓存
+        working-directory: ${{ env.KERNEL_ROOT }}
+        env:
+          PROFILE: ${{ inputs.pixel_profile }}
+          PLATFORM: ${{ inputs.android_version }}-${{ inputs.kernel_version }}
+        run: |
+          cache="$HOME/.cache/bazel"
+          gc_flags=""
+          if [[ -n "$PROFILE" ]]; then
+            # 同一 KMI 下由 Bazel 按 action 输入区分源码、工具链和编译配置。
+            cache="${XDG_CACHE_HOME:-$HOME/.cache}/pixel-gki/$GITHUB_REPOSITORY_ID/v1/$RUNNER_ARCH/$PLATFORM-kmi$PIXEL_KMI"
+            help_file="$RUNNER_TEMP/bazel-help"
+            if tools/bazel help build > "$help_file"; then
+              for prefix in --disk_cache_gc --experimental_disk_cache_gc; do
+                if grep -q -- "${prefix}_max_size" "$help_file" &&
+                   grep -q -- "${prefix}_max_age" "$help_file" &&
+                   grep -q -- "${prefix}_idle_delay" "$help_file"; then
+                  gc_flags="${prefix}_max_size=30G ${prefix}_max_age=14d ${prefix}_idle_delay=10s"
+                  break
+                fi
+              done
+            fi
+            if [[ -z "$gc_flags" ]]; then
+              echo "::warning::无法启用 Bazel 自动回收，请检查 Runner 缓存占用"
+            fi
+            echo "Bazel 缓存目录 \`$cache\`" >> "$GITHUB_STEP_SUMMARY"
+          fi
+          mkdir -p "$cache"
+          echo "BAZEL_DISK_CACHE=$cache" >> "$GITHUB_ENV"
+          echo "BAZEL_GC_FLAGS=$gc_flags" >> "$GITHUB_ENV"
 
       - name: Verify source version against the Pixel OTA
         if: inputs.pixel_a9_compat
@@ -936,8 +972,8 @@ jobs:
       - name: 克隆 Droidspaces 补丁仓库
         if: inputs.clean_build != true && inputs.droidspaces != 'off'
         run: |
-          git clone --depth 1 https://github.com/ravindu644/Droidspaces-OSS.git /tmp/Droidspaces-OSS
-          echo "DROIDSPACES_PATCHES=/tmp/Droidspaces-OSS/Documentation/resources/kernel-patches/GKI" >> $GITHUB_ENV
+          git clone --depth 1 https://github.com/ravindu644/Droidspaces-OSS.git "$RUNNER_TEMP/Droidspaces-OSS"
+          echo "DROIDSPACES_PATCHES=$RUNNER_TEMP/Droidspaces-OSS/Documentation/resources/kernel-patches/GKI" >> $GITHUB_ENV
 
       # ==================== 备份原始构建配置 ====================
       # defconfig 用于 fragment；build.config.gki.aarch64 用于后续构建匹配 system_dlkm。
@@ -1342,7 +1378,7 @@ jobs:
         run: |
           set -e
           echo "Integrating Re-Kernel..."
-          TMP_REKERNEL=/tmp/rekernel
+          TMP_REKERNEL="$RUNNER_TEMP/rekernel"
           rm -rf "$TMP_REKERNEL"
           git clone --depth 1 https://github.com/Sakion-Team/Re-Kernel.git "$TMP_REKERNEL"
 
@@ -1647,7 +1683,7 @@ jobs:
                   exit 1
                 fi
               fi
-              tools/bazel build --disk_cache="$HOME/.cache/bazel" --config=fast $STAMP_FLAG $LTO_FLAG $NOTRIM_FLAG $FRAG_FLAG //common:kernel_aarch64_dist || exit 1
+              tools/bazel build --config=fast --disk_cache="$BAZEL_DISK_CACHE" $BAZEL_GC_FLAGS $STAMP_FLAG $LTO_FLAG $NOTRIM_FLAG $FRAG_FLAG //common:kernel_aarch64_dist || exit 1
               strings ./bazel-bin/common/kernel_aarch64/Image | grep 'Linux version'
             fi
 
@@ -1854,7 +1890,7 @@ jobs:
 
           DIST_DIR="$GITHUB_WORKSPACE/gki-dist/$CONFIG"
           mkdir -p "$DIST_DIR"
-          tools/bazel run --disk_cache="$HOME/.cache/bazel" --config=fast \
+          tools/bazel run --config=fast --disk_cache="$BAZEL_DISK_CACHE" $BAZEL_GC_FLAGS \
             $STAMP_FLAG $LTO_FLAG $FRAG_FLAG //common:kernel_aarch64_dist -- --destdir="$DIST_DIR"
 
           echo "=== matching GKI dist ==="
@@ -1958,7 +1994,7 @@ jobs:
                   exit 1
                 fi
               fi
-              tools/bazel build --disk_cache="$HOME/.cache/bazel" --config=fast $STAMP_FLAG $LTO_FLAG $NOTRIM_FLAG $FRAG_FLAG //common:kernel_aarch64_dist || exit 1
+              tools/bazel build --config=fast --disk_cache="$BAZEL_DISK_CACHE" $BAZEL_GC_FLAGS $STAMP_FLAG $LTO_FLAG $NOTRIM_FLAG $FRAG_FLAG //common:kernel_aarch64_dist || exit 1
               strings ./bazel-bin/common/kernel_aarch64/Image | grep 'Linux version'
             fi
 

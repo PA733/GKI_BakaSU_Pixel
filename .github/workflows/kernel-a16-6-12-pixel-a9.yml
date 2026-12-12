@@ -81,8 +81,9 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y erofs-utils e2fsprogs lz4 zstd python3-pyelftools
+          export GOBIN="$RUNNER_TEMP/bin"
           go install github.com/xishang0128/payload-dumper-go/cmd/payload-dumper@v0.1.6
-          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+          echo "$GOBIN" >> "$GITHUB_PATH"
       - name: Read stock kernel and module baselines
         id: stock
         env:
