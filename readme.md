@@ -50,6 +50,25 @@
 
 启用 `use_zram` 的非 clean 构建还会上传 `-pixel-zram-boot`。其中的 `boot.img.gz` 和 `vendor_kernel_boot.img.gz` 是同一次构建的配套镜像，解压后用于同一 slot。包内的 `pixel-lz4kd-config.zip` 用于在启动时选择 LZ4KD。
 
+### Pixel 自托管 Runner 依赖
+
+在 Debian 13 主机上由管理员一次性安装依赖。工作流无需 sudo。
+
+```bash
+apt-get install -y build-essential git curl wget jq zip unzip rsync bc cpio xz-utils openssl \
+  ccache python3 python3-pyelftools python3-kconfiglib bison flex libssl-dev libelf-dev \
+  dwarves erofs-utils e2fsprogs util-linux lz4 zstd golang-go liblzma-dev
+```
+
+切换到 Runner 用户后执行以下命令，安装 OTA 提取工具和 Android repo 启动器。
+
+```bash
+mkdir -p "$HOME/.local/bin"
+GOBIN="$HOME/.local/bin" go install github.com/xishang0128/payload-dumper-go/cmd/payload-dumper@v0.1.6
+curl -fsSL https://storage.googleapis.com/git-repo-downloads/repo -o "$HOME/.local/bin/repo"
+chmod 0755 "$HOME/.local/bin/repo"
+```
+
 ### Pixel 构建缓存与并行任务
 
 `gki-build` 跳过卸载系统软件的清理步骤。Bazel 磁盘缓存保存在 Runner 用户的 `$XDG_CACHE_HOME`（默认 `~/.cache`）下，实际路径见 Actions 运行摘要。缓存按仓库 ID、缓存版本、Runner 架构、Android 版本、内核主次版本和 KMI 代数分组。同组设备共享缓存目录，由 Bazel 按每个构建动作的输入和参数判断能否复用。切换设备、固件或工作流提交无需整体清空缓存。每台设备仍单独提取 OTA、校验内核和模块、打包镜像。

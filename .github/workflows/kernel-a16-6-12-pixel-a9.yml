@@ -77,13 +77,14 @@ jobs:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
-      - name: Install OTA extraction tools
+      - name: Check preinstalled OTA tools
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y erofs-utils e2fsprogs lz4 zstd python3-pyelftools
-          export GOBIN="$RUNNER_TEMP/bin"
-          go install github.com/xishang0128/payload-dumper-go/cmd/payload-dumper@v0.1.6
-          echo "$GOBIN" >> "$GITHUB_PATH"
+          export PATH="$HOME/.local/bin:/usr/sbin:$PATH"
+          for tool in payload-dumper blkid fsck.erofs debugfs lz4 zstd jq curl git openssl; do
+            command -v "$tool" || { echo "::error::Missing OTA tool: $tool"; exit 1; }
+          done
+          /usr/bin/python3 -c 'from elftools.elf.elffile import ELFFile'
+          printf '%s\n' "$HOME/.local/bin" /usr/sbin >> "$GITHUB_PATH"
       - name: Read stock kernel and module baselines
         id: stock
         env:

@@ -206,7 +206,7 @@ jobs:
 
       # ==================== 初始化构建环境 ====================
       # 设置各种路径变量，包括内核源码、补丁、工具等目录
-      - name: 初始化构建环境
+      - name: 设置本次构建路径
         run: |
           # 构建配置标识
           KERNEL_CONFIG="${{ inputs.android_version }}-${{ inputs.kernel_version }}-${{ inputs.sub_level }}"
@@ -237,7 +237,19 @@ jobs:
           SUSFS_LATEST_COMMIT_DATE=未启用
           EOF
 
-          # 下载并配置 repo 工具 (用于同步 Android 内核源码)
+      - name: 检查预装的构建工具
+        if: runner.environment == 'self-hosted'
+        run: |
+          export PATH="$HOME/.local/bin:/usr/sbin:$PATH"
+          for tool in repo jq ccache git curl make gcc bison flex pahole lz4 openssl zip unzip; do
+            command -v "$tool" || { echo "::error::Missing build tool: $tool"; exit 1; }
+          done
+          printf '%s\n' "$HOME/.local/bin" /usr/sbin >> "$GITHUB_PATH"
+          echo "REPO=$(command -v repo)" >> "$GITHUB_ENV"
+
+      - name: 下载 repo 工具
+        if: runner.environment == 'github-hosted'
+        run: |
           mkdir -p "$GITHUB_WORKSPACE/git-repo"
           curl -L https://storage.googleapis.com/git-repo-downloads/repo -o "$GITHUB_WORKSPACE/git-repo/repo"
           chmod 0755 "$GITHUB_WORKSPACE/git-repo/repo"
@@ -256,6 +268,7 @@ jobs:
       # ==================== 安装编译依赖 ====================
       # 安装内核编译所需的各种工具和库（使用 apt 缓存加速）
       - name: 安装编译依赖
+        if: runner.environment == 'github-hosted'
         run: |
           sudo apt-get update
           sudo apt-get install -y ccache python3 python3-pip git curl build-essential libssl-dev bison flex libelf-dev dwarves lz4
@@ -1211,9 +1224,11 @@ jobs:
           # and integrate LZ4KD without the legacy Crypto API patch stack.
           if [ "${{ inputs.kernel_version }}" = "6.12" ]; then
             bash "$ZZH_PATCHES/zram/apply_lz4kd_6_12.sh" "$SUKISU_PATCHES"
-            python3 -m pip install --target "$RUNNER_TEMP/lz4kd-kconfiglib" kconfiglib==14.1.0
-            PYTHONPATH="$RUNNER_TEMP/lz4kd-kconfiglib" python3 \
-              "$GITHUB_WORKSPACE/tests/check_lz4kd_linkage.py" .
+            if [[ "${{ runner.environment }}" == github-hosted ]]; then
+              python3 -m pip install --target "$RUNNER_TEMP/lz4kd-kconfiglib" kconfiglib==14.1.0
+              export PYTHONPATH="$RUNNER_TEMP/lz4kd-kconfiglib"
+            fi
+            python3 "$GITHUB_WORKSPACE/tests/check_lz4kd_linkage.py" .
             exit 0
           fi
 
