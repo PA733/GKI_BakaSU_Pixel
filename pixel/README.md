@@ -23,7 +23,7 @@
 | `use_filesystems` | `tmpfs`、`f2fs`、`erofs` | TMPFS 增加 xattr、POSIX ACL 和 64 位 inode 支持。F2FS 修正元数据页连续性和超级块校验。EROFS 修正缓冲区调整、LZ4 边界和 xattr 资源释放。 |
 | `use_network` | `bbr3`、`cake`、`fq_codel` | 使用独立的 GKI 兼容 `bbr3` 拥塞控制，保留原有 `bbr`。编入 CAKE、fq_codel，不自动替换接口队列。 |
 | `use_power` | `rcu_lazy`、`wq_power` | 启用延迟 RCU 回调和节能工作队列的默认策略。取消 `rcu_lazy` 时保留原厂实现并设置默认停用。 |
-| `use_bakasu` | 独立复选框 | 内置 BakaSU。`kernelsu_branch` 留空使用固定提交，也可指定该仓库的分支或提交。关闭时跳过 SUSFS。 |
+| `use_bakasu` | 独立复选框 | 内置 BakaSU。`kernelsu_branch` 留空时每次构建先查询上游默认分支的最新提交，再按提交号查找缓存。也可指定分支或提交。关闭时跳过 SUSFS。 |
 | `enable_susfs` | 独立复选框 | 接入与 BakaSU 匹配的 SUSFS。 |
 | `use_nomount` | 独立复选框 | 内置 NoMount v2.2.0，支持 UID 隔离。规则由配套的 protocol 22 元模块管理。 |
 | `use_bbg` | 独立复选框 | 将 Baseband Guard 加入原有 LSM 列表，保留 SELinux 和已有顺序。 |
@@ -79,7 +79,7 @@ Kleaf 在 `--config=fast` 下保留增量编译结果。只有路径、文件模
 `pixel-stock-<设备代号>-<Build ID>` 中保存原厂版本、源码清单、证书与模块基线。`-pixel-verification` 中的 `standard.json`、`builtin.json` 及同名 `.config` 分别记录实际内核的 Image SHA-256、选中功能、上游版本、关键符号和校验数量。仅构建标准版时只有一组文件。
 
 1. 验证 OTA 设备、Build ID 和分区哈希。校验系统模块的名称、`vermagic` 和签名，提取符号版本。涉及 ZRAM 时读取 `vendor_kernel_boot` 和 `vendor_dlkm`，排除单独的 16 KiB 模块。额外核对厂商 ramdisk 中的 `zsmalloc.ko` 签名，以及包括三个可替换驱动在内的所有早期模块的 `module_layout`。
-2. 比对原厂内核标识、页大小、KMI 代数、源码提交及工具链清单。所有可选源码固定到提交，远程补丁另校验 SHA-256。补丁冲突、意外的源码布局或缺失依赖会中止构建。
+2. 比对原厂内核标识、页大小、KMI 代数、源码提交及工具链清单。本次构建使用的可选源码提交号记录在 `pixel-sources.json` 中，远程补丁另校验 SHA-256。补丁冲突、意外的源码布局或缺失依赖会中止构建。
 3. 从产出的 Image 提取配置并核对证书，检查 `System.map`、`modules.builtin`、`vmlinux.symvers` 和 `Module.symvers`。保留签名保护、符号裁剪和模块版本检查。Re-Kernel 额外核对原厂 Rust Binder 的事务事件和布局 CRC。检查 Binder 与 Re-Kernel、BBRv3 与默认拥塞控制、ZSMALLOC 与压缩后端及 ZRAM 的初始化顺序。
 4. 使用固件源码清单中的 `avbtool` 生成并验证无签名的 AVB 哈希页脚。回读镜像，对照已验证的内核、分区尺寸、ramdisk 和 AVB 元数据。工作流不会启动内核、刷写设备或测量性能。
 

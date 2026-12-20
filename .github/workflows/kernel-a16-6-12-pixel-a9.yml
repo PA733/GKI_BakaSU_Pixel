@@ -28,7 +28,7 @@ on:
         type: boolean
         default: false
       kernelsu_branch:
-        description: "BakaSU（原 ReSukiSU）分支或提交，留空使用已验证的版本"
+        description: "BakaSU（原 ReSukiSU）分支或提交，留空跟踪上游默认分支的最新提交"
         type: string
         default: ""
       enable_susfs:

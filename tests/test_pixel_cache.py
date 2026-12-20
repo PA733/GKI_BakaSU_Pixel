@@ -134,6 +134,30 @@ class SourceCache(TemporaryCache):
                          (self.pin, False))
         self.assertEqual((parent / "wanted").read_text(), "keep local edit")
 
+    def test_bakasu_default_tracks_remote_head_before_cache_lookup(self):
+        name, _, revision = sources.REPOS["bakasu"]
+        self.enterContext(patch.dict(sources.REPOS, bakasu=(name, self.url, revision)))
+        self.enterContext(patch.object(sources, "ANYKERNEL", ("AnyKernel3", self.url, self.pin)))
+
+        def build(label, expected, branch=""):
+            workspace = self.root / label
+            kernel = workspace / "kernel"
+            kernel.mkdir(parents=True)
+            sources.fetch(workspace, kernel, {"bakasu"}, branch, cache=self.cache)
+            pins = json.loads((workspace / "pixel-sources.json").read_text())
+            self.assertEqual(pins["KernelSU"], expected)
+            self.assertEqual(sources.git(kernel / name, "rev-parse", "HEAD"), expected)
+
+        build("initial", self.pin)
+        sources.git(self.origin, "checkout", "-qb", "next")
+        tip = self.commit("third")
+        build("updated", tip)
+        build("pinned", self.pin, self.pin)
+        build("explicit", self.pin, "main")
+        self.origin.rename(self.root / "offline")
+        with self.assertRaises(sources.subprocess.CalledProcessError):
+            build("unreachable", tip)
+
     def test_moving_branch_is_always_refreshed(self):
         for name in ("one", "two"):
             expected = self.commit(name)

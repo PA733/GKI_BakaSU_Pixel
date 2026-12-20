@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Fetch and integrate pinned, optional sources for Pixel android16-6.12."""
+"""Fetch and integrate optional sources for Pixel android16-6.12."""
 
 import argparse
 import hashlib
@@ -29,8 +29,7 @@ GS_FILES = (f"/{GOOGLE_GS}/drivers/block/zram/", f"/{GOOGLE_GS}/include/trace/ev
 REPOS = {
     "builtin_zram": ("Google-Pixel", "https://github.com/GrapheneOS/kernel_pixel.git",
                      "0ba4747f81af52027f52ce821f4d4b8b704a9acc"),
-    "bakasu": ("KernelSU", "https://github.com/Baka-SU/BakaSU.git",
-               "ee6f4c6d95aceb355856382e933b796e32df47d1"),
+    "bakasu": ("KernelSU", "https://github.com/Baka-SU/BakaSU.git", "HEAD"),
     "susfs": ("susfs4ksu", "https://gitlab.com/simonpunk/susfs4ksu.git",
               "13815a70fb2f25e01783d4dccf5aa031e9facdbc"),
     "unicode": ("Action-Build", "https://github.com/Numbersf/Action-Build.git",
@@ -195,8 +194,15 @@ def fetch(workspace, kernel, features, branch, *, clean=False, cache=None):
     for feature, (name, url, revision) in REPOS.items():
         if ("susfs" if feature == "unicode" else feature) not in features:
             continue
-        if feature == "bakasu" and branch:
-            revision = branch
+        if feature == "bakasu":
+            revision = branch.strip() or revision
+            if revision == "HEAD":
+                # Resolve before looking in the cache so each run follows the default branch.
+                remote = git(workspace, "ls-remote", "--exit-code", url, "HEAD")
+                match = re.fullmatch(r"([0-9a-f]{40})\tHEAD", remote)
+                if not match:
+                    raise ValueError(f"Invalid BakaSU HEAD from {url}: {remote}")
+                revision = match.group(1)
         if feature == "susfs":
             config = dict(line.split("=", 1) for line in (workspace / "config/config").read_text().splitlines()
                           if "=" in line and not line.startswith("#"))
