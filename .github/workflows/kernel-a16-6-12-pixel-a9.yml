@@ -149,6 +149,7 @@ jobs:
       - name: Read stock kernel and module baselines
         id: stock
         env:
+          PIXEL_RUNNER_ENVIRONMENT: ${{ runner.environment }}
           MODEL: ${{ inputs.device }}
           FIRMWARE_BUILD: ${{ inputs.firmware_build }}
         run: |

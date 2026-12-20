@@ -9,8 +9,11 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
+import time
 from pathlib import Path
 
+import pixel_cache
 from pixel_features import TUNABLES, get_features
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -113,11 +116,80 @@ def prepare_anykernel(path, *, clean):
     (path / "banner").unlink(missing_ok=True)
 
 
-def fetch(workspace, kernel, features, branch, *, clean=False):
+def cached_checkout(cache, path, url, revision, history, sparse=()):
+    # Branches and short SHAs must be resolved against the current upstream.
+    if cache is None or not re.fullmatch("[a-fA-F0-9]{40}", revision):
+        options = {"sparse": sparse} if sparse else {}
+        return checkout(path, url, revision, history, **options), False
+    commit = revision.lower()
+
+    def restore(entry):
+        # Restore Git metadata only. Checkout recreates the selected files even
+        # for sparse builds and keeps the tags/history needed by Kbuild.
+        if not (entry / "git/HEAD").is_file():
+            return False
+        with tempfile.TemporaryDirectory(dir=path.parent) as tmp:
+            work = Path(tmp) / "repo"
+            try:
+                shutil.copytree(entry / "git", work / ".git", symlinks=True)
+                # An incomplete entry must not make Git walk up into the
+                # Actions checkout that contains this temporary directory.
+                git(work, "--git-dir=.git", "--work-tree=.", "checkout", "-q", "--force", "--detach", commit)
+                if git(work, "--git-dir=.git", "rev-parse", "HEAD") != commit:
+                    return False
+            except (OSError, subprocess.CalledProcessError):
+                return False
+            work.rename(path)
+        print(f"{path.name}: {commit} (cached)")
+        return True
+
+    def populate(entry):
+        checkout(path, url, revision, history, sparse=sparse)
+        shutil.copytree(path / ".git", entry / "git", symlinks=True)
+
+    hit = pixel_cache.cached(cache / "sources-v1", pixel_cache.key(url, commit, history, sparse),
+                             4096, restore, populate)
+    return commit, hit
+
+
+def fetch_patch(cache, path, url, digest):
+    def download():
+        subprocess.run(["curl", "-fsSL", "--retry", "3", "--max-time", "120",
+                        f"https://raw.githubusercontent.com/{url}", "-o", path], check=True)
+        check_digest(path, digest)
+
+    if cache is None:
+        download()
+        return False
+
+    def restore(entry):
+        patch = entry / "patch"
+        if not patch.is_file() or pixel_cache.digest(patch) != digest:
+            return False
+        shutil.copyfile(patch, path)
+        return True
+
+    def populate(entry):
+        download()
+        shutil.copyfile(path, entry / "patch")
+
+    return pixel_cache.cached(cache / "patches-v1", digest, 64, restore, populate)
+
+
+def fetch(workspace, kernel, features, branch, *, clean=False, cache=None):
     if clean and features:
         raise ValueError("Refusing optional sources for a clean build")
+    start = time.monotonic()
+    hits = 0
+
+    def source(*args, **kwargs):
+        nonlocal hits
+        commit, hit = cached_checkout(cache, *args, **kwargs)
+        hits += hit
+        return commit
+
     name, url, revision = ANYKERNEL
-    pins = {name: checkout(workspace / name, url, revision, False)}
+    pins = {name: source(workspace / name, url, revision, False)}
     if "bakasu" not in features:
         prepare_anykernel(workspace / name, clean=clean)
     for feature, (name, url, revision) in REPOS.items():
@@ -134,15 +206,20 @@ def fetch(workspace, kernel, features, branch, *, clean=False):
                     raise ValueError("Custom SUSFS revision must be a full commit ID")
         history = feature in {"bakasu", "bbg"}
         dest = (kernel if history else workspace) / name
-        pins[name] = checkout(dest, url, revision, history,
-                              sparse=GS_FILES if feature == "builtin_zram" else ())
+        pins[name] = source(dest, url, revision, history,
+                            sparse=GS_FILES if feature == "builtin_zram" else ())
+    if cache is not None:
+        pixel_cache.report("Git 依赖", f"命中 {hits}/{len(pins)}", start, cache / "sources-v1")
+    start = time.monotonic()
+    patches = hits = 0
     for feature, (url, digest) in PATCHES.items():
         if feature in features:
             path = workspace / f"{feature}.patch"
-            subprocess.run(["curl", "-fsSL", "--retry", "3", "--max-time", "120",
-                            f"https://raw.githubusercontent.com/{url}", "-o", path], check=True)
-            check_digest(path, digest)
+            patches += 1
+            hits += fetch_patch(cache, path, url, digest)
             pins[feature] = {"source": url, "sha256": digest}
+    if cache is not None and patches:
+        pixel_cache.report("固定补丁", f"命中 {hits}/{patches}", start, cache / "patches-v1")
     (workspace / "pixel-sources.json").write_text(json.dumps(pins, indent=2) + "\n")
 
 
@@ -275,7 +352,7 @@ def main():
     features = get_features()
     if args.action == "fetch":
         fetch(workspace, kernel, features, os.getenv("KSU_BRANCH", ""),
-              clean=os.environ["PIXEL_CLEAN_BUILD"] == "true")
+              clean=os.environ["PIXEL_CLEAN_BUILD"] == "true", cache=pixel_cache.root())
     elif args.action == "drivers":
         drivers(workspace, kernel / "common", features)
     elif args.action == "builtin":

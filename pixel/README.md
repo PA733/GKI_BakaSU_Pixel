@@ -57,11 +57,22 @@
 - Re-Kernel 固定使用 11.7 的 Generic Netlink 协议。客户端需支持名为 `rekernel` 的 family。修改监控集合和接收事件需要 `CAP_NET_ADMIN`。Rust Binder 仅报告其事务跟踪点实际发出的事件，异步调用保留事务码，接口名留空。未启用依赖 C Binder 私有队列的异步清理。
 - BakaSU Manager、NoMount 元模块和 Lovers Kernel Tuner 均为外部工具。此 Action 不打包应用、不启用应用侧学习，实际可用项取决于对应应用、固件和调频策略。
 
-## 自托管 Runner 的源码缓存
+## 自托管 Runner 的缓存
 
-Pixel A9 构建在 `${XDG_CACHE_HOME:-$HOME/.cache}/pixel-gki/$GITHUB_REPOSITORY_ID/repo-v1/$RUNNER_ARCH/android16-6.12` 保存 repo 的 Git 数据。首次同步需要下载源码。之后同一台机器上共用该目录的任务会跳过已缓存的固定提交，仍会联网初始化 manifest 并获取缺少的版本。日志中的 `existing projects: True` 表示发现了已有项目，具体复用情况取决于本次 OTA 的提交。
+Pixel A9 在 `${XDG_CACHE_HOME:-$HOME/.cache}/pixel-gki/$GITHUB_REPOSITORY_ID/` 下保留以下数据。首次构建填充本机缓存。不同 Runner 只有在共享该目录时才能复用下载内容。固件任务仍通过本次运行的 artifact 把原厂基线交给构建任务，因此两个任务可以在不同主机运行。
 
-缓存更新和复制期间会加锁，随后各任务独立检出源码并校验 OTA 清单。同一文件系统上通过硬链接复用 Git pack，跨文件系统时会复制文件。缓存会随版本增加而占用更多空间。如需清理或重建，请在没有同步任务时移除上述 `android16-6.12` 缓存目录。
+| 目录 | 复用条件和清理规则 |
+|---|---|
+| `firmware-v1/` | 每次查询官方 OTA 列表，按机型、Build ID、URL、官方 SHA256、分区选择和解析脚本版本匹配。命中后复核所有文件的摘要、启动镜像分区哈希和清单提交。最多 2 GiB。 |
+| `sources-v1/` | 按上游地址、完整提交号、历史和稀疏检出选项保存 Git 数据。每次在私有目录重新检出。分支或短提交号仍从上游解析。最多 4 GiB。 |
+| `patches-v1/` | 按 SHA256 保存并校验下载的补丁。最多 64 MiB。 |
+| `repo-v1/$RUNNER_ARCH/android16-6.12/` | 同步时按 OTA 固定提交补齐 Git 对象。更新和复制期间加锁。同一文件系统上用硬链接共享 Git pack，其他元数据独立。上次超过 64 GiB 时下次同步重建。 |
+| `work-v1/$RUNNER_ARCH/<工作区编号>/` | 按 Runner 名和工作区路径隔离。每次创建干净的 `kernel/`，同步时并行删除上一份源码。`out/` 保存 Kleaf 中间文件和 Bazel 本地输出。清单变更、切换 Clean 模式、上次编译中断或失败、超过 14 天或 40 GiB 时，下次构建重建输出。 |
+| `v1/$RUNNER_ARCH/android16-6.12-kmi*/` | 保留原有 Bazel 磁盘缓存。支持自动回收的 Bazel 按 30 GiB 和 14 天清理。 |
+
+固件、Git 依赖和补丁缓存超过 30 天未使用会失效，写入时优先保留最近使用的条目。容量限制按目录分别生效，构建期间需要为新旧源码和临时文件预留额外空间。手动清理前请先确认没有任务使用相应目录。
+
+Kleaf 在 `--config=fast` 下保留增量编译结果。只有路径、文件模式和内容 SHA256 都一致的常规源文件才会恢复之前的修改时间，避免重新检出导致 Make 全量编译。版本标记、OTA 清单核对、内核和模块验证照常执行。GitHub Actions 摘要分别显示下载缓存命中、同步前已存在的提交数、耗时和目录占用。Kleaf 的相同文件数只反映输入是否相同，实际编译复用情况看同一行的 Bazel 统计和耗时。
 
 ## 静态验证与来源
 

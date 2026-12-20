@@ -217,6 +217,8 @@ jobs:
       # ==================== 初始化构建环境 ====================
       # 设置各种路径变量，包括内核源码、补丁、工具等目录
       - name: 设置本次构建路径
+        env:
+          PIXEL_RUNNER_ENVIRONMENT: ${{ runner.environment }}
         run: |
           # 构建配置标识
           KERNEL_CONFIG="${{ inputs.android_version }}-${{ inputs.kernel_version }}-${{ inputs.sub_level }}"
@@ -226,6 +228,9 @@ jobs:
           fi
           CONFIG="${{ inputs.android_version }}-${{ inputs.kernel_version }}.${{ inputs.sub_level }}-${{ inputs.os_patch_level }}${REVISION_SUFFIX}"
           KERNEL_ROOT="$GITHUB_WORKSPACE/$KERNEL_CONFIG"
+          if [[ "${{ inputs.pixel_a9_compat }}" == true && "$PIXEL_RUNNER_ENVIRONMENT" == self-hosted ]]; then
+            KERNEL_ROOT="$(python3 scripts/pixel_kleaf.py prepare)"
+          fi
           mkdir -p "$KERNEL_ROOT"
           tools_root="$GITHUB_WORKSPACE"
           if [[ "${{ inputs.pixel_a9_compat }}" == true ]]; then
@@ -461,6 +466,8 @@ jobs:
 
       - name: 获取 Pixel 构建依赖
         if: inputs.pixel_a9_compat
+        env:
+          PIXEL_RUNNER_ENVIRONMENT: ${{ runner.environment }}
         run: python3 scripts/pixel_sources.py fetch
 
       - name: 测试 6.12 LZ4KD 后端
@@ -483,7 +490,11 @@ jobs:
             # 同一 KMI 下由 Bazel 按 action 输入区分源码、工具链和编译配置。
             cache="${XDG_CACHE_HOME:-$HOME/.cache}/pixel-gki/$GITHUB_REPOSITORY_ID/v1/$RUNNER_ARCH/$PLATFORM-kmi$PIXEL_KMI"
             help_file="$RUNNER_TEMP/bazel-help"
-            if tools/bazel help build > "$help_file"; then
+            startup=()
+            if [[ -n "${KLEAF_OUTPUT_ROOT:-}" ]]; then
+              startup+=("--output_root=$KLEAF_OUTPUT_ROOT")
+            fi
+            if tools/bazel "${startup[@]}" help build > "$help_file"; then
               for prefix in --disk_cache_gc --experimental_disk_cache_gc; do
                 if grep -q -- "${prefix}_max_size" "$help_file" &&
                    grep -q -- "${prefix}_max_age" "$help_file" &&

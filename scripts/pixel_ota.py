@@ -6,14 +6,21 @@ import gzip
 import hashlib
 import json
 import re
+import shutil
 import struct
 import subprocess
 import sys
+import time
 import xml.etree.ElementTree as ET
 from email.utils import parsedate_to_datetime
 from html.parser import HTMLParser
 from pathlib import Path
 from urllib.parse import urlsplit
+
+if __package__:
+    from . import pixel_cache
+else:
+    import pixel_cache
 
 
 class ReleaseTable(HTMLParser):
@@ -290,6 +297,73 @@ def resolve_sources(identity, cert, work, output):
     return dict(source=source, superproject=rev, manifest_revision=template_rev, revisions=pins)
 
 
+def create_profile(device, build, url, ota_hash, work, output, vendor):
+    hashes = extract_partitions(url, device, build, work,
+                                include_vendor_kernel_boot=vendor)
+    kernel = unpack_kernel((work / "boot.img").read_bytes())
+    identity = kernel_identity(kernel)
+    (work / "Image").write_bytes(kernel)
+    stock_modules(work, output, include_vendor=vendor)
+    sources = resolve_sources(identity, output / "stock-gki-cert.pem", work, output)
+    metadata = json.loads((work / "metadata_info.json").read_text())["properties"]
+    patch = datetime.date.fromisoformat(metadata["post-security-patch-level"])
+    profile = dict(device=device, build=build, ota_url=url, ota_sha256=ota_hash,
+                   security_patch=patch.isoformat(), partitions=hashes, **sources, **identity)
+    (output / "profile.json").write_text(json.dumps(profile, indent=2) + "\n")
+
+
+def prepare_profile(device, build, url, ota_hash, work, output, vendor, cache):
+    """Cache only the verified boot images and derived stock-profile artifacts."""
+    if cache is None:
+        create_profile(device, build, url, ota_hash, work, output, vendor)
+        return
+
+    start = time.monotonic()
+    work.mkdir(parents=True, exist_ok=True)
+    parsers = [pixel_cache.digest(Path(__file__).with_name(name)) for name in
+               ("pixel_ota.py", "pixel_modules.py", "prepare_pixel_zram.py")]
+    identity = pixel_cache.key(device, build, url, ota_hash, vendor, parsers)
+    files = {name: output / name for name in (
+        "profile.json", "manifest.xml", "stock-gki-cert.pem", "stock-module-info.json",
+        "stock-module-crcs.tsv", "stock-module-crcs-critical.tsv")}
+    files["boot.img"] = work / "boot.img"
+    if vendor:
+        files["vendor_kernel_boot.img"] = work / "vendor_kernel_boot.img"
+        files["vendor-dlkm.json"] = output / "vendor-dlkm.json"
+
+    def restore(entry):
+        try:
+            sums = json.loads((entry / "checksums.json").read_text())
+            if sums != {name: pixel_cache.digest(entry / name) for name in files}:
+                return False
+            profile = json.loads((entry / "profile.json").read_text())
+            if (profile["device"], profile["build"], profile["ota_url"], profile["ota_sha256"]) != (
+                    device, build, url, ota_hash):
+                return False
+            for name in files:
+                if name.endswith(".img") and sums[name] != profile["partitions"][name[:-4]]:
+                    return False
+            if validate_manifest((entry / "manifest.xml").read_bytes(), profile["common"]) != profile["revisions"]:
+                return False
+        except (OSError, ValueError, KeyError, TypeError, ET.ParseError):
+            return False
+        for name, dest in files.items():
+            shutil.copyfile(entry / name, dest)
+        return True
+
+    def populate(entry):
+        create_profile(device, build, url, ota_hash, work, output, vendor)
+        sums = {}
+        for name, path in files.items():
+            shutil.copyfile(path, entry / name)
+            sums[name] = pixel_cache.digest(path)
+        (entry / "checksums.json").write_text(json.dumps(sums))
+
+    directory = cache / "firmware-v1"
+    hit = pixel_cache.cached(directory, identity, 2048, restore, populate)
+    pixel_cache.report("OTA 原厂基线", "命中" if hit else "重新提取", start, directory)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("device", choices=["kodiak", "grizzly", "cubs", "yogi"])
@@ -304,18 +378,10 @@ def main():
     output.mkdir(parents=True, exist_ok=True)
     build, url, ota_hash = resolve_ota(args.device, args.build.strip(), acknowledged=True)
     print(f"{args.device} {build} {url}", flush=True)
-    hashes = extract_partitions(url, args.device, build, work,
-                                include_vendor_kernel_boot=args.include_vendor_kernel_boot)
-    kernel = unpack_kernel((work / "boot.img").read_bytes())
-    identity = kernel_identity(kernel)
-    (work / "Image").write_bytes(kernel)
-    stock_modules(work, output, include_vendor=args.include_vendor_kernel_boot)
-    sources = resolve_sources(identity, output / "stock-gki-cert.pem", work, output)
-    metadata = json.loads((work / "metadata_info.json").read_text())["properties"]
-    patch = datetime.date.fromisoformat(metadata["post-security-patch-level"])
-    profile = dict(device=args.device, build=build, ota_url=url, ota_sha256=ota_hash,
-                   security_patch=patch.isoformat(), partitions=hashes, **sources, **identity)
-    (output / "profile.json").write_text(json.dumps(profile, indent=2) + "\n")
+    prepare_profile(args.device, build, url, ota_hash, work, output, args.include_vendor_kernel_boot,
+                    pixel_cache.root())
+    identity = json.loads((output / "profile.json").read_text())
+    patch = datetime.date.fromisoformat(identity["security_patch"])
     if args.github_output:
         with args.github_output.open("a") as out:
             print(f"target={args.device}-{build}", file=out)

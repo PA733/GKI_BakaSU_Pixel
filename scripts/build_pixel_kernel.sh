@@ -38,4 +38,9 @@ args=(--config=fast --disk_cache="$BAZEL_DISK_CACHE" "${gc_flags[@]}" --config=s
 if [[ -s "$fragment" ]]; then
     args+=("--defconfig_fragment=//common:arch/arm64/configs/ksu.fragment")
 fi
-tools/bazel build "${args[@]}" //common:kernel_aarch64_dist
+args+=(//common:kernel_aarch64_dist)
+if [[ -n "${KLEAF_OUTPUT_ROOT:-}" ]]; then
+    python3 "$GITHUB_WORKSPACE/scripts/pixel_kleaf.py" build "${1:-main}" "${args[@]}"
+else
+    tools/bazel build "${args[@]}"
+fi
