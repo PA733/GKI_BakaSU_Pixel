@@ -57,6 +57,12 @@
 - Re-Kernel 固定使用 11.7 的 Generic Netlink 协议。客户端需支持名为 `rekernel` 的 family。修改监控集合和接收事件需要 `CAP_NET_ADMIN`。Rust Binder 仅报告其事务跟踪点实际发出的事件，异步调用保留事务码，接口名留空。未启用依赖 C Binder 私有队列的异步清理。
 - BakaSU Manager、NoMount 元模块和 Lovers Kernel Tuner 均为外部工具。此 Action 不打包应用、不启用应用侧学习，实际可用项取决于对应应用、固件和调频策略。
 
+## 自托管 Runner 的源码缓存
+
+Pixel A9 构建在 `${XDG_CACHE_HOME:-$HOME/.cache}/pixel-gki/$GITHUB_REPOSITORY_ID/repo-v1/$RUNNER_ARCH/android16-6.12` 保存 repo 的 Git 数据。首次同步需要下载源码。之后同一台机器上共用该目录的任务会跳过已缓存的固定提交，仍会联网初始化 manifest 并获取缺少的版本。日志中的 `existing projects: True` 表示发现了已有项目，具体复用情况取决于本次 OTA 的提交。
+
+缓存更新和复制期间会加锁，随后各任务独立检出源码并校验 OTA 清单。同一文件系统上通过硬链接复用 Git pack，跨文件系统时会复制文件。缓存会随版本增加而占用更多空间。如需清理或重建，请在没有同步任务时移除上述 `android16-6.12` 缓存目录。
+
 ## 静态验证与来源
 
 `pixel-stock-<设备代号>-<Build ID>` 中保存原厂版本、源码清单、证书与模块基线。`-pixel-verification` 中的 `standard.json`、`builtin.json` 及同名 `.config` 分别记录实际内核的 Image SHA-256、选中功能、上游版本、关键符号和校验数量。仅构建标准版时只有一组文件。

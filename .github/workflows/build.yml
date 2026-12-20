@@ -412,14 +412,12 @@ jobs:
       # ==================== 初始化并同步内核源码 ====================
       # 使用 repo 工具从 AOSP 获取 GKI 内核源码
       - name: 初始化并同步内核源码
+        env:
+          PIXEL_RUNNER_ENVIRONMENT: ${{ runner.environment }}
         working-directory: ${{ env.KERNEL_ROOT }}
         run: |
           if [[ "${{ inputs.pixel_a9_compat }}" == true ]]; then
-            # Keep repo's AOSP remote as the base for relative manifest fetch URLs.
-            "$REPO" init --depth=1 -u https://android.googlesource.com/kernel/manifest -b common-android16-6.12-sp --repo-rev=v2.16
-            cp "$RUNNER_TEMP/pixel-stock/manifest.xml" .repo/manifests/pixel-stock.xml
-            "$REPO" init -m pixel-stock.xml --depth=1 --repo-rev=v2.16
-            "$REPO" sync -c -d -j"$(nproc)" --no-tags --fail-fast
+            python3 "$GITHUB_WORKSPACE/scripts/sync_pixel_repo.py"
             "$REPO" manifest -r -o "$RUNNER_TEMP/pixel-checkout.xml"
             PYTHONPATH="$GITHUB_WORKSPACE/scripts" python3 - "$RUNNER_TEMP" <<'PYTHON'
           import json, sys
